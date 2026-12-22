@@ -62,15 +62,26 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import coil3.compose.AsyncImage
 import com.example.examscan.R
-import com.example.examscan.data.AppSettings
+import com.example.examscan.data.FloatRect
+import com.example.examscan.data.ImageProcessor
 import com.example.examscan.data.PageEditParams
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.hypot
 
 private enum class EditorTab(val title: String) {
     CROP("Crop"),
@@ -81,10 +92,12 @@ private enum class EditorTab(val title: String) {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PageImageEditorScreen(vm: AppViewModel, nav: NavHostController, pageId: Long) {
-    val settings by vm.settings.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val density = LocalDensity.current
 
     var file by remember { mutableStateOf<File?>(null) }
+    var imageDims by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var edits by remember { mutableStateOf(PageEditParams()) }
     var initialized by remember { mutableStateOf(false) }
     var showOriginal by remember { mutableStateOf(false) }
@@ -98,13 +111,11 @@ fun PageImageEditorScreen(vm: AppViewModel, nav: NavHostController, pageId: Long
     LaunchedEffect(pageId) {
         val loaded = vm.getPage(pageId)
         if (loaded != null) {
-            file = File(loaded.originalPath)
-            val saved = loaded.editParams()
-            edits = if (saved.isIdentity() && settings?.defaultImageFilter != null) {
-                saved.copy(filter = settings?.defaultImageFilter ?: AppSettings.DEFAULT_FILTER)
-            } else {
-                saved
-            }
+            val loadedFile = File(loaded.originalPath)
+            file = loadedFile
+            // Preserve persisted edits faithfully when opening an existing page.
+            edits = loaded.editParams()
+            imageDims = withContext(Dispatchers.IO) { ImageProcessor.readImageDimensions(loadedFile) }
             initialized = true
         }
     }
@@ -112,7 +123,7 @@ fun PageImageEditorScreen(vm: AppViewModel, nav: NavHostController, pageId: Long
     val previewColorFilter = remember(edits, showOriginal) {
         if (showOriginal) null
         else {
-            val androidMatrix = com.example.examscan.data.ImageProcessor.buildColorMatrix(edits)
+            val androidMatrix = ImageProcessor.buildColorMatrix(edits)
             androidMatrix?.let { ColorFilter.colorMatrix(ColorMatrix(it.array)) }
         }
     }
@@ -355,34 +366,91 @@ fun PageImageEditorScreen(vm: AppViewModel, nav: NavHostController, pageId: Long
                 Modifier
             }
 
+            val srcW = imageDims?.first?.toFloat() ?: 0f
+            val srcH = imageDims?.second?.toFloat() ?: 0f
+            val effectiveRotation = if (showOriginal) 0 else edits.rotation
+            val effectiveStraighten = if (showOriginal) 0f else edits.straighten
+            val rotatedDims = remember(srcW, srcH, effectiveRotation, effectiveStraighten) {
+                if (srcW > 0f && srcH > 0f) {
+                    ImageProcessor.computeRotatedDimensions(srcW, srcH, effectiveRotation, effectiveStraighten)
+                } else 0f to 0f
+            }
+            val fitRect = remember(viewportSize, rotatedDims) {
+                if (viewportSize.width > 0 && viewportSize.height > 0 && rotatedDims.first > 0f && rotatedDims.second > 0f) {
+                    ImageProcessor.computeFitRect(
+                        viewportSize.width.toFloat(),
+                        viewportSize.height.toFloat(),
+                        rotatedDims.first,
+                        rotatedDims.second
+                    )
+                } else {
+                    FloatRect(0f, 0f, viewportSize.width.toFloat(), viewportSize.height.toFloat())
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .padding(16.dp)
+                    .onSizeChanged { viewportSize = it }
                     .then(gestureModifier),
                 contentAlignment = Alignment.Center
             ) {
-                AsyncImage(
-                    model = file,
-                    contentDescription = if (showOriginal) "Original page preview" else "Edited page preview",
-                    modifier = Modifier
+                val hasExactGeometry = srcW > 0f && srcH > 0f && rotatedDims.first > 0f && fitRect.width > 0f
+                val imageModifier = if (hasExactGeometry) {
+                    val scale = fitRect.width / rotatedDims.first
+                    val unrotW = with(density) { (srcW * scale).toDp() }
+                    val unrotH = with(density) { (srcH * scale).toDp() }
+                    Modifier
+                        .size(unrotW, unrotH)
+                        .graphicsLayer { rotationZ = previewRotation }
+                } else {
+                    Modifier
                         .fillMaxSize()
-                        .padding(16.dp)
-                        .graphicsLayer {
-                            scaleX = zoom
-                            scaleY = zoom
-                            translationX = panOffset.x
-                            translationY = panOffset.y
-                            rotationZ = previewRotation
-                        },
-                    contentScale = ContentScale.Fit,
-                    colorFilter = previewColorFilter
-                )
+                        .graphicsLayer { rotationZ = previewRotation }
+                }
 
-                if (activeTab == EditorTab.CROP && !showOriginal) {
+                val transformClipModifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = zoom
+                        scaleY = zoom
+                        translationX = panOffset.x
+                        translationY = panOffset.y
+                    }
+                    .drawWithContent {
+                        if (!showOriginal && activeTab != EditorTab.CROP && hasExactGeometry) {
+                            val cl = fitRect.left + fitRect.width * edits.cropLeft
+                            val ct = fitRect.top + fitRect.height * edits.cropTop
+                            val cr = fitRect.right - fitRect.width * edits.cropRight
+                            val cb = fitRect.bottom - fitRect.height * edits.cropBottom
+                            clipRect(left = cl, top = ct, right = cr.coerceAtLeast(cl + 1f), bottom = cb.coerceAtLeast(ct + 1f)) {
+                                this@drawWithContent.drawContent()
+                            }
+                        } else {
+                            drawContent()
+                        }
+                    }
+
+                Box(
+                    modifier = transformClipModifier,
+                    contentAlignment = Alignment.Center
+                ) {
+                    AsyncImage(
+                        model = file,
+                        contentDescription = if (showOriginal) "Original page preview" else "Edited page preview",
+                        modifier = imageModifier,
+                        contentScale = if (hasExactGeometry) ContentScale.FillBounds else ContentScale.Fit,
+                        colorFilter = previewColorFilter
+                    )
+                }
+
+                if (activeTab == EditorTab.CROP && !showOriginal && fitRect.width > 1f && fitRect.height > 1f) {
                     InteractiveCropOverlay(
                         edits = edits,
+                        imageBounds = fitRect,
                         onUpdate = { edits = it },
-                        modifier = Modifier.fillMaxSize().padding(16.dp)
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
 
@@ -434,62 +502,97 @@ fun PageImageEditorScreen(vm: AppViewModel, nav: NavHostController, pageId: Long
 @Composable
 private fun InteractiveCropOverlay(
     edits: PageEditParams,
+    imageBounds: FloatRect,
     onUpdate: (PageEditParams) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val accent = MaterialTheme.colorScheme.primary
-    var activeEdge by remember { mutableStateOf<String?>(null) }
+    val currentEdits by rememberUpdatedState(edits)
+    val currentBounds by rememberUpdatedState(imageBounds)
+    val currentOnUpdate by rememberUpdatedState(onUpdate)
+    var activeHandle by remember { mutableStateOf<String?>(null) }
 
     Canvas(
-        modifier = modifier.pointerInput(edits) {
+        modifier = modifier.pointerInput(Unit) {
             detectDragGestures(
                 onDragStart = { start ->
-                    val w = size.width.toFloat().coerceAtLeast(1f)
-                    val h = size.height.toFloat().coerceAtLeast(1f)
-                    val x = start.x / w
-                    val y = start.y / h
-                    val dLeft = abs(x - edits.cropLeft)
-                    val dRight = abs(x - (1f - edits.cropRight))
-                    val dTop = abs(y - edits.cropTop)
-                    val dBottom = abs(y - (1f - edits.cropBottom))
-                    activeEdge = listOf(
-                        "L" to dLeft,
-                        "R" to dRight,
-                        "T" to dTop,
-                        "B" to dBottom
-                    ).minByOrNull { it.second }?.first
+                    val b = currentBounds
+                    val e = currentEdits
+                    val bw = b.width.coerceAtLeast(1f)
+                    val bh = b.height.coerceAtLeast(1f)
+                    val left = b.left + bw * e.cropLeft
+                    val right = b.right - bw * e.cropRight
+                    val top = b.top + bh * e.cropTop
+                    val bottom = b.bottom - bh * e.cropBottom
+                    val cornerThreshold = 36.dp.toPx()
+
+                    val corner = listOf(
+                        "TL" to hypot(start.x - left, start.y - top),
+                        "TR" to hypot(start.x - right, start.y - top),
+                        "BL" to hypot(start.x - left, start.y - bottom),
+                        "BR" to hypot(start.x - right, start.y - bottom)
+                    ).minByOrNull { it.second }
+
+                    activeHandle = if (corner != null && corner.second <= cornerThreshold) {
+                        corner.first
+                    } else {
+                        listOf(
+                            "L" to abs(start.x - left),
+                            "R" to abs(start.x - right),
+                            "T" to abs(start.y - top),
+                            "B" to abs(start.y - bottom)
+                        ).minByOrNull { it.second }?.first
+                    }
                 },
-                onDragEnd = { activeEdge = null },
-                onDragCancel = { activeEdge = null },
+                onDragEnd = { activeHandle = null },
+                onDragCancel = { activeHandle = null },
                 onDrag = { change, dragAmount ->
                     change.consume()
-                    val w = size.width.toFloat().coerceAtLeast(1f)
-                    val h = size.height.toFloat().coerceAtLeast(1f)
-                    val dx = dragAmount.x / w
-                    val dy = dragAmount.y / h
-                    val next = when (activeEdge) {
-                        "L" -> edits.copy(cropLeft = (edits.cropLeft + dx).coerceIn(0f, 0.4f))
-                        "R" -> edits.copy(cropRight = (edits.cropRight - dx).coerceIn(0f, 0.4f))
-                        "T" -> edits.copy(cropTop = (edits.cropTop + dy).coerceIn(0f, 0.4f))
-                        "B" -> edits.copy(cropBottom = (edits.cropBottom - dy).coerceIn(0f, 0.4f))
-                        else -> edits
+                    val b = currentBounds
+                    val e = currentEdits
+                    val bw = b.width.coerceAtLeast(1f)
+                    val bh = b.height.coerceAtLeast(1f)
+                    val dx = dragAmount.x / bw
+                    val dy = dragAmount.y / bh
+                    val next = when (activeHandle) {
+                        "TL" -> e.copy(
+                            cropLeft = (e.cropLeft + dx).coerceIn(0f, 0.4f),
+                            cropTop = (e.cropTop + dy).coerceIn(0f, 0.4f)
+                        )
+                        "TR" -> e.copy(
+                            cropRight = (e.cropRight - dx).coerceIn(0f, 0.4f),
+                            cropTop = (e.cropTop + dy).coerceIn(0f, 0.4f)
+                        )
+                        "BL" -> e.copy(
+                            cropLeft = (e.cropLeft + dx).coerceIn(0f, 0.4f),
+                            cropBottom = (e.cropBottom - dy).coerceIn(0f, 0.4f)
+                        )
+                        "BR" -> e.copy(
+                            cropRight = (e.cropRight - dx).coerceIn(0f, 0.4f),
+                            cropBottom = (e.cropBottom - dy).coerceIn(0f, 0.4f)
+                        )
+                        "L" -> e.copy(cropLeft = (e.cropLeft + dx).coerceIn(0f, 0.4f))
+                        "R" -> e.copy(cropRight = (e.cropRight - dx).coerceIn(0f, 0.4f))
+                        "T" -> e.copy(cropTop = (e.cropTop + dy).coerceIn(0f, 0.4f))
+                        "B" -> e.copy(cropBottom = (e.cropBottom - dy).coerceIn(0f, 0.4f))
+                        else -> e
                     }
-                    onUpdate(next.normalized())
+                    currentOnUpdate(next.normalized())
                 }
             )
         }
     ) {
-        val left = size.width * edits.cropLeft
-        val top = size.height * edits.cropTop
-        val right = size.width * (1f - edits.cropRight)
-        val bottom = size.height * (1f - edits.cropBottom)
-        val shade = Color.Black.copy(alpha = 0.42f)
+        val left = imageBounds.left + imageBounds.width * edits.cropLeft
+        val top = imageBounds.top + imageBounds.height * edits.cropTop
+        val right = imageBounds.right - imageBounds.width * edits.cropRight
+        val bottom = imageBounds.bottom - imageBounds.height * edits.cropBottom
+        val shade = Color.Black.copy(alpha = 0.46f)
 
-        // Dim excluded outer margins
-        drawRect(shade, Offset.Zero, Size(size.width, top))
-        drawRect(shade, Offset(0f, bottom), Size(size.width, size.height - bottom))
-        drawRect(shade, Offset(0f, top), Size(left, bottom - top))
-        drawRect(shade, Offset(right, top), Size(size.width - right, bottom - top))
+        // Dim excluded margins within the actual image bounds.
+        drawRect(shade, Offset(imageBounds.left, imageBounds.top), Size(imageBounds.width, (top - imageBounds.top).coerceAtLeast(0f)))
+        drawRect(shade, Offset(imageBounds.left, bottom), Size(imageBounds.width, (imageBounds.bottom - bottom).coerceAtLeast(0f)))
+        drawRect(shade, Offset(imageBounds.left, top), Size((left - imageBounds.left).coerceAtLeast(0f), (bottom - top).coerceAtLeast(0f)))
+        drawRect(shade, Offset(right, top), Size((imageBounds.right - right).coerceAtLeast(0f), (bottom - top).coerceAtLeast(0f)))
 
         // Crisp crop border
         drawRect(
@@ -499,7 +602,7 @@ private fun InteractiveCropOverlay(
             style = Stroke(width = 3.dp.toPx())
         )
 
-        // Handle bars along each edge center
+        // Edge handles
         val barLen = 28.dp.toPx()
         val barStroke = 5.dp.toPx()
         val cx = (left + right) / 2f
@@ -508,5 +611,12 @@ private fun InteractiveCropOverlay(
         drawLine(Color.White, Offset(cx - barLen / 2f, bottom), Offset(cx + barLen / 2f, bottom), barStroke)
         drawLine(Color.White, Offset(left, cy - barLen / 2f), Offset(left, cy + barLen / 2f), barStroke)
         drawLine(Color.White, Offset(right, cy - barLen / 2f), Offset(right, cy + barLen / 2f), barStroke)
+
+        // Corner dots
+        val dotR = 6.dp.toPx()
+        drawCircle(accent, radius = dotR, center = Offset(left, top))
+        drawCircle(accent, radius = dotR, center = Offset(right, top))
+        drawCircle(accent, radius = dotR, center = Offset(left, bottom))
+        drawCircle(accent, radius = dotR, center = Offset(right, bottom))
     }
 }

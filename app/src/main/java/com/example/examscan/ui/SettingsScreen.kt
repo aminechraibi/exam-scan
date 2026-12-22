@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Restore
@@ -99,6 +100,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     val scope = rememberCoroutineScope()
     val snackbarHost = remember { SnackbarHostState() }
     val settingsState by vm.settings.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
     val settings = settingsState ?: AppSettings()
     val metadata = remember(context) { AppMetadata.read(context) }
 
@@ -107,6 +109,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     var showCategories by remember { mutableStateOf(false) }
     var viewerText by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var backupProgress by remember { mutableStateOf<BusyProgress?>(null) }
 
     val noBrowserMessage = stringResource(R.string.error_no_browser)
     val backupExportedMsg = stringResource(R.string.backup_exported_msg)
@@ -121,14 +124,41 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                runCatching { vm.exportBackup(uri) }
-                    .onSuccess { snackbarHost.showSnackbar(backupExportedMsg) }
-                    .onFailure {
-                        Diagnostics.log(DiagnosticCategory.STORAGE, "backup_export_failed", error = it)
-                        snackbarHost.showSnackbar(
-                            context.getString(R.string.backup_failed_msg, it.message ?: "Error")
-                        )
+                backupProgress = BusyProgress("Exporting JSON metadata backup…")
+                try {
+                    vm.exportBackup(uri)
+                    snackbarHost.showSnackbar(backupExportedMsg)
+                } catch (it: Throwable) {
+                    Diagnostics.log(DiagnosticCategory.STORAGE, "backup_export_failed", error = it)
+                    snackbarHost.showSnackbar(
+                        context.getString(R.string.backup_failed_msg, it.message ?: "Error")
+                    )
+                } finally {
+                    backupProgress = null
+                }
+            }
+        }
+    }
+
+    val exportZipBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                backupProgress = BusyProgress("Creating full portable ZIP backup…")
+                try {
+                    vm.exportFullZipBackup(uri) { cur, total ->
+                        backupProgress = BusyProgress("Archiving scan $cur/$total…", cur, total)
                     }
+                    snackbarHost.showSnackbar(backupExportedMsg)
+                } catch (it: Throwable) {
+                    Diagnostics.log(DiagnosticCategory.STORAGE, "backup_zip_export_failed", error = it)
+                    snackbarHost.showSnackbar(
+                        context.getString(R.string.backup_failed_msg, it.message ?: "Error")
+                    )
+                } finally {
+                    backupProgress = null
+                }
             }
         }
     }
@@ -138,18 +168,29 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                runCatching { vm.restoreBackup(uri) }
-                    .onSuccess { summary ->
-                        snackbarHost.showSnackbar(
-                            context.getString(R.string.backup_restored_msg, summary.examsRestored)
-                        )
+                backupProgress = BusyProgress("Validating and restoring backup…")
+                try {
+                    val summary = vm.restoreBackup(uri) { cur, total ->
+                        backupProgress = BusyProgress("Restoring scan $cur/$total…", cur, total)
                     }
-                    .onFailure {
-                        Diagnostics.log(DiagnosticCategory.STORAGE, "backup_restore_failed", error = it)
-                        snackbarHost.showSnackbar(
-                            context.getString(R.string.restore_failed_msg, it.message ?: "Invalid file")
+                    val msg = if (summary.imagesRestored > 0) {
+                        context.getString(
+                            R.string.backup_restored_full_msg,
+                            summary.examsRestored,
+                            summary.imagesRestored
                         )
+                    } else {
+                        context.getString(R.string.backup_restored_msg, summary.examsRestored)
                     }
+                    snackbarHost.showSnackbar(msg)
+                } catch (it: Throwable) {
+                    Diagnostics.log(DiagnosticCategory.STORAGE, "backup_restore_failed", error = it)
+                    snackbarHost.showSnackbar(
+                        context.getString(R.string.restore_failed_msg, it.message ?: "Invalid file")
+                    )
+                } finally {
+                    backupProgress = null
+                }
             }
         }
     }
@@ -326,6 +367,17 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Button(
+                                onClick = {
+                                    val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                                    exportZipBackupLauncher.launch("examscan-full-backup-$stamp.zip")
+                                },
+                                modifier = Modifier.testTag("export_zip_backup_button")
+                            ) {
+                                Icon(Icons.Default.FolderZip, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.backup_export_zip_title))
+                            }
                             OutlinedButton(
                                 onClick = {
                                     val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -339,7 +391,9 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                             }
                             OutlinedButton(
                                 onClick = {
-                                    restoreBackupLauncher.launch(arrayOf("application/json", "text/plain"))
+                                    restoreBackupLauncher.launch(
+                                        arrayOf("application/zip", "application/json", "text/plain")
+                                    )
                                 },
                                 modifier = Modifier.testTag("restore_backup_button")
                             ) {
@@ -678,6 +732,8 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
             }
         )
     }
+
+    (backupProgress ?: busy)?.let { BusyOverlay(it) }
 }
 
 @Composable

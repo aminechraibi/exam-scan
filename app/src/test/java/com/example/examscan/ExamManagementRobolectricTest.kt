@@ -40,6 +40,10 @@ import java.util.zip.ZipInputStream
 
 @Implements(PdfDocument::class)
 class TestPdfDocumentShadow {
+    companion object {
+        val lastStartedPageSizes = mutableListOf<Pair<Int, Int>>()
+    }
+
     private var pageCount = 0
     private var isClosed = false
 
@@ -47,11 +51,13 @@ class TestPdfDocumentShadow {
     fun __constructor__() {
         isClosed = false
         pageCount = 0
+        lastStartedPageSizes.clear()
     }
 
     @Implementation
     fun startPage(pageInfo: PdfDocument.PageInfo): PdfDocument.Page {
         check(!isClosed) { "document is closed!" }
+        lastStartedPageSizes += pageInfo.pageWidth to pageInfo.pageHeight
         val canvas = Canvas(Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888))
         return ReflectionHelpers.callConstructor(
             PdfDocument.Page::class.java,
@@ -103,6 +109,11 @@ class ExamManagementRobolectricTest {
         File(context.filesDir, "scans").deleteRecursively()
         File(context.cacheDir, "exports").deleteRecursively()
         File(context.cacheDir, "trash").deleteRecursively()
+        runCatching {
+            val field = androidx.core.content.FileProvider::class.java.getDeclaredField("sCache")
+            field.isAccessible = true
+            (field.get(null) as? MutableMap<*, *>)?.clear()
+        }
     }
 
     @After
@@ -143,7 +154,7 @@ class ExamManagementRobolectricTest {
         helper.writableDatabase.close()
 
         val migrated = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         try {
@@ -158,6 +169,54 @@ class ExamManagementRobolectricTest {
             assertEquals("ORIGINAL", page.editFilter)
             assertEquals(1f, page.editContrast, 0.001f)
             assertEquals("", page.contentHash)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(dbName)
+        }
+        Unit
+    }
+
+    @Test
+    fun `room migration 2 to 3 deduplicates paper numbers and enforces unique index`() = runBlocking {
+        val dbName = "migration_test_v2.db"
+        context.deleteDatabase(dbName)
+
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(dbName)
+            .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+                override fun onCreate(sqlDb: SupportSQLiteDatabase) {
+                    sqlDb.execSQL("CREATE TABLE IF NOT EXISTS `exams` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `examDate` TEXT NOT NULL, `pagesPerPaper` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                    sqlDb.execSQL("CREATE TABLE IF NOT EXISTS `papers` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `examId` INTEGER NOT NULL, `paperNumber` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `displayName` TEXT NOT NULL DEFAULT '', `sortOrder` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`examId`) REFERENCES `exams`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                    sqlDb.execSQL("CREATE INDEX IF NOT EXISTS `index_papers_examId` ON `papers` (`examId`)")
+                    sqlDb.execSQL("CREATE TABLE IF NOT EXISTS `pages` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `paperId` INTEGER NOT NULL, `pageNumber` INTEGER NOT NULL, `originalPath` TEXT NOT NULL, `labeledPath` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `contentHash` TEXT NOT NULL DEFAULT '', `editRotation` INTEGER NOT NULL DEFAULT 0, `editStraighten` REAL NOT NULL DEFAULT 0, `editFilter` TEXT NOT NULL DEFAULT 'ORIGINAL', `editContrast` REAL NOT NULL DEFAULT 1, `editBrightness` REAL NOT NULL DEFAULT 0, `editCropLeft` REAL NOT NULL DEFAULT 0, `editCropTop` REAL NOT NULL DEFAULT 0, `editCropRight` REAL NOT NULL DEFAULT 0, `editCropBottom` REAL NOT NULL DEFAULT 0, FOREIGN KEY(`paperId`) REFERENCES `papers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                    sqlDb.execSQL("CREATE INDEX IF NOT EXISTS `index_pages_paperId` ON `pages` (`paperId`)")
+                    sqlDb.execSQL("INSERT INTO `exams` VALUES (1, 'Dup Exam', '2026-12-20', 2, 1000)")
+                    sqlDb.execSQL("INSERT INTO `papers` VALUES (10, 1, 1, 1001, 1001, 'First', 1)")
+                    sqlDb.execSQL("INSERT INTO `papers` VALUES (11, 1, 1, 1002, 1002, 'Second', 2)")
+                }
+
+                override fun onUpgrade(sqlDb: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+            })
+            .build()
+        val helper = FrameworkSQLiteOpenHelperFactory().create(config)
+        helper.writableDatabase.close()
+
+        val migrated = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val papers = migrated.paperDao().getForExam(1).map { it.paper }.sortedBy { it.id }
+            assertEquals(2, papers.size)
+            assertEquals(listOf(1, 2), papers.map { it.paperNumber })
+            // Verify unique index blocks duplicate (examId, paperNumber).
+            assertThrows(Exception::class.java) {
+                runBlocking {
+                    migrated.paperDao().insert(
+                        com.example.examscan.data.PaperEntity(examId = 1, paperNumber = 1)
+                    )
+                }
+            }
         } finally {
             migrated.close()
             context.deleteDatabase(dbName)
@@ -324,6 +383,151 @@ class ExamManagementRobolectricTest {
         ImageProcessor.cleanupStaleTempFiles(context.filesDir, context.cacheDir)
         assertTrue(realFile.exists())
         assertFalse(staleTmp.exists())
+    }
+
+    @Test
+    fun `pdf export keeps standard A4 dimensions across all quality presets`() = runBlocking {
+        val examId = repo.createExam("A4Check", "2026-12-22", 1)
+        repo.addSinglePaper(examId, listOf(solidJpegUri(Color.DKGRAY, "a4")))
+        PdfQualityPreset.entries.forEach { preset ->
+            val res = repo.exportWithOptions(
+                examId,
+                ExportOptions(format = ExportFormat.PDF, pdfQuality = preset)
+            )
+            assertEquals(1, res.pageCount)
+            assertEquals(listOf(595 to 842), TestPdfDocumentShadow.lastStartedPageSizes)
+        }
+    }
+
+    @Test
+    fun `export fails cleanly instead of skipping missing or corrupted pages`() = runBlocking {
+        val examId = repo.createExam("StrictExport", "2026-12-22", 2)
+        val p1 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.RED, "ok1"), solidJpegUri(Color.BLUE, "ok2")))
+        val missingTarget = db.pageDao().getForPaper(p1).last()
+        File(missingTarget.labeledPath).delete()
+
+        assertThrows(Throwable::class.java) {
+            runBlocking {
+                repo.exportWithOptions(examId, ExportOptions(format = ExportFormat.PDF, includeLabeled = true))
+            }
+        }
+        assertThrows(Throwable::class.java) {
+            runBlocking {
+                repo.exportWithOptions(examId, ExportOptions(format = ExportFormat.ZIP, includeLabeled = true))
+            }
+        }
+
+        // Replace with corrupted bytes
+        File(missingTarget.labeledPath).writeText("corrupt non-image")
+        assertThrows(Throwable::class.java) {
+            runBlocking {
+                repo.exportWithOptions(examId, ExportOptions(format = ExportFormat.ZIP, includeLabeled = true))
+            }
+        }
+        Unit
+    }
+
+    @Test
+    fun `undo paper reassigns unique number when original number was reused`() = runBlocking {
+        val examId = repo.createExam("UndoCollision", "2026-12-22", 1)
+        val p1 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.CYAN, "orig1")))
+        val paper1 = db.paperDao().get(p1)!!
+        val snap = repo.deletePaperWithUndo(paper1)
+
+        // Create a new paper that takes paperNumber = 1
+        val pNew = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.GREEN, "new1")))
+        assertEquals(1, db.paperDao().get(pNew)!!.paperNumber)
+
+        assertTrue(repo.undo(snap))
+        val numbers = db.paperDao().getForExam(examId).map { it.paper.paperNumber }.sorted()
+        assertEquals(listOf(1, 2), numbers)
+    }
+
+    @Test
+    fun `pending scan store persists requests and recovers staged batches`() = runBlocking {
+        val storeA = com.example.examscan.data.PendingScanStore(context)
+        val req = com.example.examscan.data.PendingScanRequest(
+            kind = com.example.examscan.data.PendingScanKind.BULK,
+            examId = 42L,
+            pagesPerPaper = 3
+        )
+        storeA.saveRequest(req)
+
+        // Simulate recreation with a new PendingScanStore instance.
+        val storeB = com.example.examscan.data.PendingScanStore(context)
+        val restored = storeB.consumeRequest()
+        assertEquals(com.example.examscan.data.PendingScanKind.BULK, restored?.kind)
+        assertEquals(42L, restored?.examId)
+        assertEquals(3, restored?.pagesPerPaper)
+        assertEquals(null, storeB.readRequest())
+
+        val uri = solidJpegUri(Color.MAGENTA, "staged")
+        val batch = storeB.stageIncomingBatch(req, listOf(uri))
+        assertEquals(1, storeB.listBatches().size)
+        assertTrue(File(batch.filePaths.single()).isFile)
+
+        storeB.removeBatch(batch.id)
+        assertTrue(storeB.listBatches().isEmpty())
+    }
+
+    @Test
+    fun `backfillLegacyContentHashes computes sha256 without altering labeled image bytes`() = runBlocking {
+        val examId = repo.createExam("LegacyHash", "2026-12-22", 1)
+        val p1 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.YELLOW, "lh")))
+        val page = db.pageDao().getForPaper(p1).single()
+        val beforeBytes = File(page.labeledPath).readBytes()
+        db.pageDao().update(page.copy(contentHash = ""))
+        assertEquals("", db.pageDao().get(page.id)!!.contentHash)
+
+        repo.backfillLegacyContentHashes(examId)
+        val after = db.pageDao().get(page.id)!!
+        assertEquals(64, after.contentHash.length)
+        assertArrayEquals(beforeBytes, File(after.labeledPath).readBytes())
+    }
+
+    @Test
+    fun `failed applyPageEdits leaves previous valid labeled image untouched`() = runBlocking {
+        val examId = repo.createExam("SafeEdit", "2026-12-22", 1)
+        val p1 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.GRAY, "se")))
+        val page = db.pageDao().getForPaper(p1).single()
+        val beforeLabeled = File(page.labeledPath).readBytes()
+
+        // Remove original so edit rendering fails before commit.
+        File(page.originalPath).delete()
+        assertThrows(Throwable::class.java) {
+            runBlocking {
+                repo.applyPageEdits(page.id, PageEditParams(rotation = 90, filter = "GRAYSCALE"))
+            }
+        }
+        assertArrayEquals(beforeLabeled, File(page.labeledPath).readBytes())
+        assertEquals(0, db.pageDao().get(page.id)!!.editRotation)
+    }
+
+    @Test
+    fun `reorderPapers preserves hidden papers when given filtered subset`() = runBlocking {
+        val examId = repo.createExam("FilteredReorder", "2026-12-22", 1)
+        val p1 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.RED, "fr1")))
+        val p2 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.GREEN, "fr2")))
+        val p3 = repo.addSinglePaper(examId, listOf(solidJpegUri(Color.BLUE, "fr3")))
+        repo.reorderPapers(examId, listOf(p1, p2, p3))
+
+        // Pass only [p3, p1] (simulating a filtered list omitting p2)
+        repo.reorderPapers(examId, listOf(p3, p1))
+        val ordered = db.paperDao().getForExam(examId).map { it.paper }.sortedBy { it.sortOrder }.map { it.id }
+        assertEquals(listOf(p3, p1, p2), ordered)
+    }
+
+    @Test
+    fun `image editor geometry computes rotated bounds and fitRect accurately`() {
+        val (rotW, rotH) = ImageProcessor.computeRotatedDimensions(1000f, 2000f, 90, 0f)
+        assertEquals(2000f, rotW, 0.5f)
+        assertEquals(1000f, rotH, 0.5f)
+
+        val fit = ImageProcessor.computeFitRect(1000f, 1000f, rotW, rotH)
+        assertEquals(0f, fit.left, 0.5f)
+        assertEquals(250f, fit.top, 0.5f)
+        assertEquals(1000f, fit.width, 0.5f)
+        assertEquals(500f, fit.height, 0.5f)
     }
 
     private fun solidJpegUri(color: Int, name: String): Uri {

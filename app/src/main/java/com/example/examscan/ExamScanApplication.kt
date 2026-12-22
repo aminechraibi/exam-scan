@@ -5,6 +5,7 @@ import com.example.examscan.data.AppDatabase
 import com.example.examscan.data.BackupManager
 import com.example.examscan.data.ExamRepository
 import com.example.examscan.data.ImageProcessor
+import com.example.examscan.data.PendingScanStore
 import com.example.examscan.data.SettingsRepository
 import com.example.examscan.diagnostics.DiagnosticCategory
 import com.example.examscan.diagnostics.Diagnostics
@@ -28,6 +29,7 @@ class ExamScanApplication : Application() {
     }
     val settingsRepository by lazy { SettingsRepository(this) }
     val backupManager by lazy { BackupManager(this, database, settingsRepository) }
+    val pendingScanStore by lazy { PendingScanStore(this) }
 
     override fun onCreate() {
         super.onCreate()

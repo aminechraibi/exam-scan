@@ -100,6 +100,9 @@ import com.example.examscan.data.ExportOptions
 import com.example.examscan.data.ExportResult
 import com.example.examscan.data.PaperEntity
 import com.example.examscan.data.PaperWithPages
+import com.example.examscan.data.PendingScanKind
+import com.example.examscan.data.PendingScanRequest
+import com.example.examscan.data.UndoSnapshot
 import com.example.examscan.diagnostics.DiagnosticCategory
 import com.example.examscan.diagnostics.Diagnostics
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
@@ -118,9 +121,14 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
     val exam by vm.exam(examId).collectAsState(initial = null)
     val rawPapers by vm.papers(examId).collectAsState(initial = emptyList())
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val recoverableBatches by vm.recoverableBatches.collectAsStateWithLifecycle()
     val activity = LocalActivity.current ?: return
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
+
+    LaunchedEffect(examId) {
+        vm.backfillLegacyContentHashes(examId)
+    }
 
     var duplicateHashes by remember { mutableStateOf<Set<String>>(emptySet()) }
     LaunchedEffect(rawPapers) {
@@ -139,12 +147,12 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
 
     var renamingPaper by remember { mutableStateOf<PaperEntity?>(null) }
     var splittingPaper by remember { mutableStateOf<PaperWithPages?>(null) }
+    var confirmMergeIds by remember { mutableStateOf<List<Long>?>(null) }
     var showExportDialog by remember { mutableStateOf<ExportFormat?>(null) }
     var exportSelectionIds by remember { mutableStateOf<Set<Long>?>(null) }
     var readyExport by remember { mutableStateOf<ExportResult?>(null) }
     var exportProgress by remember { mutableStateOf<BusyProgress?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var pendingScan by remember { mutableStateOf<ScanMode?>(null) }
     var launchInFlight by remember { mutableStateOf(false) }
 
     val noShareAppMsg = stringResource(R.string.error_no_share_app)
@@ -152,8 +160,18 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
     val stats = remember(rawPapers, expected, duplicateHashes) {
         ExamUiRules.computeExamStats(rawPapers, expected, duplicateHashes)
     }
+    val hasActiveFilter = searchQuery.isNotBlank() || filter != PaperFilter.ALL
+    val fullCustomOrder = remember(rawPapers) {
+        rawPapers.sortedWith(compareBy<PaperWithPages> { it.paper.sortOrder }.thenBy { it.paper.paperNumber })
+    }
     val displayedPapers = remember(rawPapers, expected, searchQuery, filter, sort, duplicateHashes) {
         ExamUiRules.filterAndSortPapers(rawPapers, expected, searchQuery, filter, sort, duplicateHashes)
+    }
+    val examRecoveryBatches = remember(recoverableBatches, examId) {
+        recoverableBatches.filter {
+            it.request.examId == examId &&
+                (it.request.kind == PendingScanKind.SINGLE || it.request.kind == PendingScanKind.BULK)
+        }
     }
 
     val saveLauncher = rememberLauncherForActivityResult(StartActivityForResult()) { result ->
@@ -181,32 +199,33 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
 
     val scanLauncher = rememberLauncherForActivityResult(StartIntentSenderForResult()) { r ->
         launchInFlight = false
+        val persistedReq = vm.consumePendingScanRequest()
         if (r.resultCode == Activity.RESULT_OK) {
             val result = GmsDocumentScanningResult.fromActivityResultIntent(r.data)
             val uris = result?.pages?.map { it.imageUri }.orEmpty()
+            val effectiveReq = persistedReq ?: PendingScanRequest(
+                kind = PendingScanKind.SINGLE,
+                examId = examId,
+                pagesPerPaper = exam?.pagesPerPaper ?: 1
+            )
             Diagnostics.log(
                 DiagnosticCategory.ML_KIT,
                 "scanner_result",
-                mapOf("mode" to pendingScan?.name, "page_count" to uris.size)
+                mapOf(
+                    "mode" to effectiveReq.kind.name,
+                    "page_count" to uris.size,
+                    "recovered_req" to (persistedReq == null)
+                )
             )
-            val e = exam
-            if (e != null && uris.isNotEmpty()) {
-                when (pendingScan) {
-                    ScanMode.Single -> vm.addSingle(
-                        examId = examId,
-                        uris = uris,
-                        done = { scope.launch { snackbar.showSnackbar("Saved ${uris.size} page(s)") } },
-                        failed = { error = it.message ?: "Failed to save scan" }
-                    )
-                    ScanMode.Bulk -> vm.addBulk(
-                        examId = examId,
-                        count = e.pagesPerPaper,
-                        uris = uris,
-                        done = { scope.launch { snackbar.showSnackbar("Grouped ${uris.size} scanned page(s)") } },
-                        failed = { error = it.message ?: "Failed to save bulk scan" }
-                    )
-                    null -> {}
-                }
+            if (uris.isNotEmpty()) {
+                vm.stageAndProcessScanResult(
+                    request = effectiveReq,
+                    uris = uris,
+                    done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                    failed = { error = it.message ?: "Failed to save scan. You can retry from the recovery banner." }
+                )
+            } else {
+                error = "Scanner returned no pages. Please try scanning again."
             }
         } else {
             Diagnostics.log(DiagnosticCategory.ML_KIT, "scanner_cancelled", mapOf("result_code" to r.resultCode))
@@ -217,7 +236,12 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
         val e = exam ?: return
         if (busy != null || launchInFlight) return
         launchInFlight = true
-        pendingScan = mode
+        val req = PendingScanRequest(
+            kind = if (mode == ScanMode.Single) PendingScanKind.SINGLE else PendingScanKind.BULK,
+            examId = examId,
+            pagesPerPaper = e.pagesPerPaper
+        )
+        vm.savePendingScanRequest(req)
         val limit = if (mode == ScanMode.Single) e.pagesPerPaper else 200
         Diagnostics.log(DiagnosticCategory.ML_KIT, "scanner_requested", mapOf("mode" to mode.name, "page_limit" to limit))
         val options = GmsDocumentScannerOptions.Builder()
@@ -234,15 +258,16 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
             }
             .addOnFailureListener {
                 launchInFlight = false
+                vm.clearPendingScanRequest()
                 Diagnostics.log(DiagnosticCategory.ML_KIT, "scanner_launch_failed", error = it)
                 error = it.message ?: "Scanner unavailable"
             }
     }
 
-    fun showUndoSnackbar(message: String) {
+    fun showUndoSnackbar(snapshot: UndoSnapshot) {
         scope.launch {
             val res = snackbar.showSnackbar(
-                message = message,
+                message = snapshot.label,
                 actionLabel = "Undo",
                 duration = SnackbarDuration.Long
             )
@@ -251,7 +276,7 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                     if (!ok) error = "Could not restore item."
                 }
             } else {
-                vm.clearPendingUndo()
+                vm.clearPendingUndoIfMatches(snapshot)
             }
         }
     }
@@ -297,16 +322,7 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                         }
                         if (selectedIds.size >= 2) {
                             IconButton(onClick = {
-                                val ordered = displayedPapers.filter { it.paper.id in selectedIds }.map { it.paper.id }
-                                vm.mergePapers(
-                                    examId = examId,
-                                    paperIds = ordered,
-                                    done = {
-                                        selectedIds = emptySet()
-                                        scope.launch { snackbar.showSnackbar("Papers merged") }
-                                    },
-                                    failed = { error = it.message ?: "Merge failed" }
-                                )
+                                confirmMergeIds = displayedPapers.filter { it.paper.id in selectedIds }.map { it.paper.id }
                             }) {
                                 Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = "Merge selected papers")
                             }
@@ -322,7 +338,7 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                             selectedIds = emptySet()
                             vm.deletePapersWithUndo(
                                 targets = toDelete,
-                                onDone = { snap -> showUndoSnackbar(snap.label) },
+                                onDone = { snap -> showUndoSnackbar(snap) },
                                 onError = { error = it.message ?: "Delete failed" }
                             )
                         }) {
@@ -450,6 +466,26 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                     .fillMaxSize()
                     .widthIn(max = 720.dp)
             ) {
+                examRecoveryBatches.forEach { batch ->
+                    RecoverableScanBanner(
+                        title = stringResource(R.string.scan_recovery_title),
+                        subtitle = buildString {
+                            append(stringResource(R.string.scan_recovery_body, batch.filePaths.size))
+                            if (batch.lastError.isNotBlank()) {
+                                append(" (${batch.lastError})")
+                            }
+                        },
+                        onRetry = {
+                            vm.retryRecoverableBatch(
+                                batch = batch,
+                                done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                                failed = { error = it.message ?: "Failed to save scan" }
+                            )
+                        },
+                        onDiscard = { vm.discardRecoverableBatch(batch.id) }
+                    )
+                }
+
                 if (rawPapers.isNotEmpty()) {
                     StatsStrip(stats = stats)
                     if (showSearch) {
@@ -517,18 +553,19 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                         contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 132.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        itemsIndexed(displayedPapers, key = { _, it -> it.paper.id }) { index, pw ->
+                        itemsIndexed(displayedPapers, key = { _, it -> it.paper.id }) { _, pw ->
                             val hasDup = pw.pages.any {
                                 it.contentHash.isNotEmpty() && it.contentHash in duplicateHashes
                             }
+                            val fullIndex = fullCustomOrder.indexOfFirst { it.paper.id == pw.paper.id }
                             ManagedPaperCard(
                                 pw = pw,
                                 expected = expected,
                                 hasDuplicate = hasDup,
                                 selected = pw.paper.id in selectedIds,
                                 selectionMode = selectionMode,
-                                canMoveUp = index > 0 && sort == PaperSort.CUSTOM_ORDER,
-                                canMoveDown = index < displayedPapers.lastIndex && sort == PaperSort.CUSTOM_ORDER,
+                                canMoveUp = !hasActiveFilter && sort == PaperSort.CUSTOM_ORDER && fullIndex > 0,
+                                canMoveDown = !hasActiveFilter && sort == PaperSort.CUSTOM_ORDER && fullIndex in 0 until fullCustomOrder.lastIndex,
                                 onClick = {
                                     if (selectionMode) {
                                         selectedIds = if (pw.paper.id in selectedIds) {
@@ -546,27 +583,33 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                                 onRename = { renamingPaper = pw.paper },
                                 onSplit = { splittingPaper = pw },
                                 onMoveUp = {
-                                    val ids = displayedPapers.map { it.paper.id }.toMutableList()
-                                    val tmp = ids[index - 1]
-                                    ids[index - 1] = ids[index]
-                                    ids[index] = tmp
-                                    vm.reorderPapers(examId, ids)
+                                    if (fullIndex > 0) {
+                                        val ids = fullCustomOrder.map { it.paper.id }.toMutableList()
+                                        val tmp = ids[fullIndex - 1]
+                                        ids[fullIndex - 1] = ids[fullIndex]
+                                        ids[fullIndex] = tmp
+                                        vm.reorderPapers(examId, ids)
+                                    }
                                 },
                                 onMoveDown = {
-                                    val ids = displayedPapers.map { it.paper.id }.toMutableList()
-                                    val tmp = ids[index + 1]
-                                    ids[index + 1] = ids[index]
-                                    ids[index] = tmp
-                                    vm.reorderPapers(examId, ids)
+                                    if (fullIndex in 0 until fullCustomOrder.lastIndex) {
+                                        val ids = fullCustomOrder.map { it.paper.id }.toMutableList()
+                                        val tmp = ids[fullIndex + 1]
+                                        ids[fullIndex + 1] = ids[fullIndex]
+                                        ids[fullIndex] = tmp
+                                        vm.reorderPapers(examId, ids)
+                                    }
                                 },
                                 onExportPaper = {
                                     exportSelectionIds = setOf(pw.paper.id)
                                     showExportDialog = ExportFormat.PDF
                                 },
                                 onDelete = {
-                                    vm.deletePaperWithUndo(pw.paper) { snap ->
-                                        showUndoSnackbar(snap.label)
-                                    }
+                                    vm.deletePaperWithUndo(
+                                        p = pw.paper,
+                                        onDone = { snap -> showUndoSnackbar(snap) },
+                                        onError = { error = it.message ?: "Delete failed" }
+                                    )
                                 }
                             )
                         }
@@ -612,6 +655,35 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                     done = { scope.launch { snackbar.showSnackbar("Split into two papers") } },
                     failed = { error = it.message ?: "Split failed" }
                 )
+            }
+        )
+    }
+
+    confirmMergeIds?.let { ids ->
+        AlertDialog(
+            onDismissRequest = { confirmMergeIds = null },
+            title = { Text(stringResource(R.string.merge_confirm_title, ids.size)) },
+            text = { Text(stringResource(R.string.merge_confirm_body)) },
+            confirmButton = {
+                Button(onClick = {
+                    confirmMergeIds = null
+                    vm.mergePapers(
+                        examId = examId,
+                        paperIds = ids,
+                        done = {
+                            selectedIds = emptySet()
+                            scope.launch { snackbar.showSnackbar("Papers merged") }
+                        },
+                        failed = { error = it.message ?: "Merge failed" }
+                    )
+                }) {
+                    Text(stringResource(R.string.merge_confirm_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmMergeIds = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
@@ -824,7 +896,8 @@ private fun ManagedPaperCard(
                         AsyncImage(
                             model = coil3.request.ImageRequest.Builder(ctx)
                                 .data(File(page.labeledPath))
-                                .memoryCacheKey("${page.labeledPath}#${pw.paper.updatedAt}")
+                                .size(204, 276)
+                                .memoryCacheKey("${page.labeledPath}#${pw.paper.updatedAt}#${page.createdAt}")
                                 .build(),
                             contentDescription = "${pw.paper.effectiveTitle()} page ${page.pageNumber}",
                             modifier = Modifier.size(68.dp, 92.dp).clip(RoundedCornerShape(8.dp)),

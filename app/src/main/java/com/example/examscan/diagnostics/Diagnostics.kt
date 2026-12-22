@@ -461,10 +461,23 @@ object Diagnostics {
         }
         val finalText = if (serializedLines.isEmpty()) "" else serializedLines.joinToString("\n") + "\n"
         val finalBytes = finalText.toByteArray(Charsets.UTF_8)
-        if (finalBytes.size > MAX_BYTES) {
-            file.writeBytes(finalBytes.copyOfRange(0, MAX_BYTES.toInt()))
+        val bounded = if (finalBytes.size > MAX_BYTES) {
+            finalBytes.copyOfRange(0, MAX_BYTES.toInt())
         } else {
-            file.writeBytes(finalBytes)
+            finalBytes
+        }
+        val temp = File(file.parentFile, "${file.name}.tmp")
+        try {
+            temp.outputStream().use { out ->
+                out.write(bounded)
+                out.flush()
+            }
+            if (!temp.renameTo(file)) {
+                file.writeBytes(bounded)
+                temp.delete()
+            }
+        } catch (_: Throwable) {
+            temp.delete()
         }
     }
 

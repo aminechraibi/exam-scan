@@ -19,8 +19,15 @@ class AppMetadataRobolectricTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val info = AppMetadata.read(context)
         assertTrue(info.appName.isNotBlank())
-        assertEquals("1.2.0-debug", info.versionName)
-        assertEquals(10L, info.versionCode)
+        assertEquals("1.3.0-debug", info.versionName)
+        assertEquals(11L, info.versionCode)
+    }
+
+    @Test
+    fun `disables android cloud backup in application flags`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val allowBackup = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_ALLOW_BACKUP) != 0
+        org.junit.Assert.assertFalse("FLAG_ALLOW_BACKUP must be disabled for exam privacy", allowBackup)
     }
 
     @Test

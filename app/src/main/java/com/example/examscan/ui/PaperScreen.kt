@@ -72,8 +72,11 @@ import androidx.navigation.NavHostController
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import com.example.examscan.R
+import androidx.compose.material3.Button
 import com.example.examscan.data.PageEntity
 import com.example.examscan.data.PaperEntity
+import com.example.examscan.data.PendingScanKind
+import com.example.examscan.data.PendingScanRequest
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
@@ -90,15 +93,16 @@ private sealed interface PageAction {
 fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expected: Int) {
     val pages by vm.pages(paperId).collectAsState(initial = emptyList())
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val recoverableBatches by vm.recoverableBatches.collectAsStateWithLifecycle()
     val activity = LocalActivity.current ?: return
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val ctx = LocalContext.current
 
-    var action by remember { mutableStateOf<PageAction?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var launchInFlight by remember { mutableStateOf(false) }
     var movingPage by remember { mutableStateOf<PageEntity?>(null) }
+    var confirmMoveTarget by remember { mutableStateOf<Pair<PageEntity, PaperEntity>?>(null) }
     var examId by remember { mutableStateOf<Long?>(null) }
     var siblingPapers by remember { mutableStateOf<List<PaperEntity>>(emptyList()) }
     var duplicateHashes by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -113,26 +117,33 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
         }
     }
 
+    val paperRecoveryBatches = remember(recoverableBatches, paperId) {
+        recoverableBatches.filter {
+            (it.request.kind == PendingScanKind.INSERT || it.request.kind == PendingScanKind.REPLACE) &&
+                it.request.paperId == paperId
+        }
+    }
+
     val launcher = rememberLauncherForActivityResult(StartIntentSenderForResult()) { r ->
         launchInFlight = false
+        val persistedReq = vm.consumePendingScanRequest()
         if (r.resultCode == Activity.RESULT_OK) {
-            GmsDocumentScanningResult.fromActivityResultIntent(r.data)?.pages?.firstOrNull()?.imageUri?.let { uri ->
-                when (val a = action) {
-                    is PageAction.Replace -> vm.replace(
-                        pageId = a.id,
-                        uri = uri,
-                        done = { scope.launch { snackbar.showSnackbar("Page replaced") } },
-                        failed = { error = it.message ?: "Failed to replace page" }
-                    )
-                    is PageAction.Insert -> vm.insert(
-                        paperId = paperId,
-                        after = a.after,
-                        uri = uri,
-                        done = { scope.launch { snackbar.showSnackbar("Page inserted") } },
-                        failed = { error = it.message ?: "Failed to insert page" }
-                    )
-                    null -> {}
-                }
+            val uri = GmsDocumentScanningResult.fromActivityResultIntent(r.data)?.pages?.firstOrNull()?.imageUri
+            if (uri != null) {
+                val effectiveReq = persistedReq ?: PendingScanRequest(
+                    kind = PendingScanKind.INSERT,
+                    examId = examId ?: 0L,
+                    paperId = paperId,
+                    afterPage = pages.size
+                )
+                vm.stageAndProcessScanResult(
+                    request = effectiveReq,
+                    uris = listOf(uri),
+                    done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                    failed = { error = it.message ?: "Failed to save scanned page. You can retry from the recovery banner." }
+                )
+            } else {
+                error = "Scanner returned no page image. Please try again."
             }
         }
     }
@@ -140,7 +151,21 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
     fun scan(a: PageAction) {
         if (busy != null || launchInFlight) return
         launchInFlight = true
-        action = a
+        val req = when (a) {
+            is PageAction.Replace -> PendingScanRequest(
+                kind = PendingScanKind.REPLACE,
+                examId = examId ?: 0L,
+                paperId = paperId,
+                pageId = a.id
+            )
+            is PageAction.Insert -> PendingScanRequest(
+                kind = PendingScanKind.INSERT,
+                examId = examId ?: 0L,
+                paperId = paperId,
+                afterPage = a.after
+            )
+        }
+        vm.savePendingScanRequest(req)
         val options = GmsDocumentScannerOptions.Builder()
             .setGalleryImportAllowed(true)
             .setPageLimit(1)
@@ -152,6 +177,7 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
             .addOnSuccessListener { launcher.launch(IntentSenderRequest.Builder(it).build()) }
             .addOnFailureListener {
                 launchInFlight = false
+                vm.clearPendingScanRequest()
                 error = it.message ?: "Scanner unavailable"
             }
     }
@@ -198,69 +224,103 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
             }
         }
     ) { pad ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(pad),
-            contentAlignment = Alignment.TopCenter
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (orderedPages.isEmpty()) {
-                EmptyState(
-                    title = stringResource(R.string.paper_empty_title),
-                    text = stringResource(R.string.paper_empty_body),
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .widthIn(max = 720.dp),
-                    contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 100.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    itemsIndexed(orderedPages, key = { _, it -> it.id }) { index, page ->
-                        val isDup = page.contentHash.isNotEmpty() && page.contentHash in duplicateHashes
-                        PageEditorCard(
-                            page = page,
-                            isDuplicate = isDup,
-                            canInsert = canInsert,
-                            canMoveUp = index > 0,
-                            canMoveDown = index < orderedPages.lastIndex,
-                            onEdit = { nav.navigate("edit/${page.id}") },
-                            onRetake = { scan(PageAction.Replace(page.id)) },
-                            onInsertAfter = { scan(PageAction.Insert(page.pageNumber)) },
-                            onMoveUp = {
-                                val ids = orderedPages.map { it.id }.toMutableList()
-                                val tmp = ids[index - 1]
-                                ids[index - 1] = ids[index]
-                                ids[index] = tmp
-                                vm.reorderPages(paperId, ids)
-                            },
-                            onMoveDown = {
-                                val ids = orderedPages.map { it.id }.toMutableList()
-                                val tmp = ids[index + 1]
-                                ids[index + 1] = ids[index]
-                                ids[index] = tmp
-                                vm.reorderPages(paperId, ids)
-                            },
-                            onMoveToPaper = { movingPage = page },
-                            onDelete = {
-                                vm.deletePageWithUndo(page) { snap ->
-                                    scope.launch {
-                                        val res = snackbar.showSnackbar(
-                                            message = snap.label,
-                                            actionLabel = "Undo",
-                                            duration = SnackbarDuration.Long
-                                        )
-                                        if (res == SnackbarResult.ActionPerformed) {
-                                            vm.performUndo()
-                                        } else {
-                                            vm.clearPendingUndo()
-                                        }
-                                    }
-                                }
-                            }
+            paperRecoveryBatches.forEach { batch ->
+                RecoverableScanBanner(
+                    title = stringResource(R.string.scan_recovery_title),
+                    subtitle = buildString {
+                        append(stringResource(R.string.scan_recovery_body, batch.filePaths.size))
+                        if (batch.lastError.isNotBlank()) {
+                            append(" (${batch.lastError})")
+                        }
+                    },
+                    onRetry = {
+                        vm.retryRecoverableBatch(
+                            batch = batch,
+                            done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                            failed = { error = it.message ?: "Failed to save scan" }
                         )
+                    },
+                    onDiscard = { vm.discardRecoverableBatch(batch.id) },
+                    modifier = Modifier.widthIn(max = 720.dp)
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                if (orderedPages.isEmpty()) {
+                    EmptyState(
+                        title = stringResource(R.string.paper_empty_title),
+                        text = stringResource(R.string.paper_empty_body),
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 720.dp),
+                        contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 100.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        itemsIndexed(orderedPages, key = { _, it -> it.id }) { index, page ->
+                            val isDup = page.contentHash.isNotEmpty() && page.contentHash in duplicateHashes
+                            PageEditorCard(
+                                page = page,
+                                isDuplicate = isDup,
+                                canInsert = canInsert,
+                                canMoveUp = index > 0,
+                                canMoveDown = index < orderedPages.lastIndex,
+                                onEdit = { nav.navigate("edit/${page.id}") },
+                                onRetake = { scan(PageAction.Replace(page.id)) },
+                                onInsertAfter = { scan(PageAction.Insert(page.pageNumber)) },
+                                onMoveUp = {
+                                    val ids = orderedPages.map { it.id }.toMutableList()
+                                    val tmp = ids[index - 1]
+                                    ids[index - 1] = ids[index]
+                                    ids[index] = tmp
+                                    vm.reorderPages(paperId, ids)
+                                },
+                                onMoveDown = {
+                                    val ids = orderedPages.map { it.id }.toMutableList()
+                                    val tmp = ids[index + 1]
+                                    ids[index + 1] = ids[index]
+                                    ids[index] = tmp
+                                    vm.reorderPages(paperId, ids)
+                                },
+                                onMoveToPaper = { movingPage = page },
+                                onDelete = {
+                                    vm.deletePageWithUndo(
+                                        page = page,
+                                        onDone = { snap ->
+                                            scope.launch {
+                                                val res = snackbar.showSnackbar(
+                                                    message = snap.label,
+                                                    actionLabel = "Undo",
+                                                    duration = SnackbarDuration.Long
+                                                )
+                                                if (res == SnackbarResult.ActionPerformed) {
+                                                    vm.performUndo { ok ->
+                                                        if (!ok) error = "Could not restore page."
+                                                    }
+                                                } else {
+                                                    vm.clearPendingUndoIfMatches(snap)
+                                                }
+                                            }
+                                        },
+                                        onError = { error = it.message ?: "Delete failed" }
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -274,12 +334,45 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
             onDismiss = { movingPage = null },
             onSelect = { destPaperId ->
                 movingPage = null
-                vm.movePageToPaper(
-                    pageId = targetPage.id,
-                    targetPaperId = destPaperId,
-                    done = { scope.launch { snackbar.showSnackbar("Moved page to selected paper") } },
-                    failed = { error = it.message ?: "Move failed" }
+                val destPaper = siblingPapers.firstOrNull { it.id == destPaperId }
+                if (destPaper != null) {
+                    confirmMoveTarget = targetPage to destPaper
+                }
+            }
+        )
+    }
+
+    confirmMoveTarget?.let { (pageToMove, destPaper) ->
+        AlertDialog(
+            onDismissRequest = { confirmMoveTarget = null },
+            title = { Text(stringResource(R.string.move_confirm_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.move_confirm_body,
+                        pageToMove.pageNumber,
+                        currentPaperTitle,
+                        destPaper.effectiveTitle()
+                    )
                 )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmMoveTarget = null
+                    vm.movePageToPaper(
+                        pageId = pageToMove.id,
+                        targetPaperId = destPaper.id,
+                        done = { scope.launch { snackbar.showSnackbar("Moved page to ${destPaper.effectiveTitle()}") } },
+                        failed = { error = it.message ?: "Move failed" }
+                    )
+                }) {
+                    Text(stringResource(R.string.move_confirm_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmMoveTarget = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
@@ -324,7 +417,8 @@ private fun PageEditorCard(
             AsyncImage(
                 model = ImageRequest.Builder(ctx)
                     .data(File(page.labeledPath))
-                    .memoryCacheKey("${page.labeledPath}#${page.editRotation}_${page.editStraighten}_${page.editFilter}_${page.editContrast}_${page.editBrightness}_${page.editCropLeft}_${page.editCropTop}")
+                    .size(1200, 1600)
+                    .memoryCacheKey("${page.labeledPath}#${page.createdAt}#${page.editRotation}_${page.editStraighten}_${page.editFilter}_${page.editContrast}_${page.editBrightness}_${page.editCropLeft}_${page.editCropTop}_${page.editCropRight}_${page.editCropBottom}")
                     .build(),
                 contentDescription = "Page ${page.pageNumber}",
                 modifier = Modifier

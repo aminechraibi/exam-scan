@@ -51,6 +51,9 @@ interface PaperDao {
     @Query("SELECT COALESCE(MAX(sortOrder),0)+1 FROM papers WHERE examId=:examId")
     suspend fun nextSortOrder(examId: Long): Int
 
+    @Query("SELECT EXISTS(SELECT 1 FROM papers WHERE examId=:examId AND paperNumber=:number)")
+    suspend fun hasPaperNumber(examId: Long, number: Int): Boolean
+
     @Query("SELECT * FROM papers WHERE id=:id")
     suspend fun get(id: Long): PaperEntity?
 
@@ -71,6 +74,15 @@ interface PageDao {
 
     @Query("SELECT * FROM pages WHERE paperId=:paperId ORDER BY pageNumber")
     suspend fun getForPaper(paperId: Long): List<PageEntity>
+
+    @Query(
+        """
+        SELECT pages.* FROM pages
+        INNER JOIN papers ON pages.paperId = papers.id
+        WHERE papers.examId = :examId AND pages.contentHash = ''
+        """
+    )
+    suspend fun getPagesMissingHash(examId: Long): List<PageEntity>
 
     @Query("SELECT * FROM pages WHERE id=:id")
     suspend fun get(id: Long): PageEntity?

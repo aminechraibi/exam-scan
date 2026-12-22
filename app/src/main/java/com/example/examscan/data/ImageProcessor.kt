@@ -11,19 +11,28 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.StatFs
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class InsufficientStorageException(message: String) : IllegalStateException(message)
+
+data class FloatRect(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    val width: Float get() = (right - left).coerceAtLeast(0f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0f)
+}
 
 internal object ImageProcessor {
     const val MIN_FREE_BYTES_SCAN = 10L * 1024L * 1024L // 10 MB buffer
     const val MIN_FREE_BYTES_EXPORT = 8L * 1024L * 1024L // 8 MB buffer
     const val MAX_WORKING_DIMENSION = 2400
+    const val MAX_DECODE_PIXELS = 6_000_000L
 
     fun ensureStorageAvailable(directory: File, requiredBytes: Long) {
         val target = if (directory.exists()) directory else (directory.parentFile ?: directory)
@@ -55,6 +64,43 @@ internal object ImageProcessor {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
+    fun readImageDimensions(file: File): Pair<Int, Int>? {
+        if (!file.isFile || file.length() < 12L) return null
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+        return if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+    }
+
+    fun computeRotatedDimensions(
+        width: Float,
+        height: Float,
+        rotationDegrees: Int,
+        straightenDegrees: Float
+    ): Pair<Float, Float> {
+        val totalDeg = ((rotationDegrees.toFloat() + straightenDegrees) % 360f + 360f) % 360f
+        val rad = Math.toRadians(totalDeg.toDouble())
+        val c = abs(cos(rad)).toFloat()
+        val s = abs(sin(rad)).toFloat()
+        return (width * c + height * s) to (width * s + height * c)
+    }
+
+    fun computeFitRect(
+        containerWidth: Float,
+        containerHeight: Float,
+        contentWidth: Float,
+        contentHeight: Float
+    ): FloatRect {
+        if (containerWidth <= 0f || containerHeight <= 0f || contentWidth <= 0f || contentHeight <= 0f) {
+            return FloatRect(0f, 0f, containerWidth.coerceAtLeast(0f), containerHeight.coerceAtLeast(0f))
+        }
+        val scale = minOf(containerWidth / contentWidth, containerHeight / contentHeight)
+        val drawnW = contentWidth * scale
+        val drawnH = contentHeight * scale
+        val left = (containerWidth - drawnW) / 2f
+        val top = (containerHeight - drawnH) / 2f
+        return FloatRect(left, top, left + drawnW, top + drawnH)
+    }
+
     fun isReadableImage(file: File): Boolean {
         if (!file.isFile || file.length() < 12L) return false
         val header = ByteArray(12)
@@ -81,6 +127,11 @@ internal object ImageProcessor {
         while (largest / sample > maxDimension) {
             sample *= 2
         }
+        // Also bound decoded pixel count to avoid OOM on ultra-tall/wide scans.
+        val maxPixels = computeSafePixelBudget()
+        while ((bounds.outWidth.toLong() / sample) * (bounds.outHeight.toLong() / sample) > maxPixels) {
+            sample *= 2
+        }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -89,29 +140,78 @@ internal object ImageProcessor {
             ?: error("Cannot decode image file")
     }
 
+    private fun computeSafePixelBudget(): Long {
+        val maxHeap = Runtime.getRuntime().maxMemory()
+        // Reserve at most ~1/8 of max heap for a single ARGB_8888 working bitmap, capped at 6 MP.
+        val heapPixels = (maxHeap / 8L) / 4L
+        return heapPixels.coerceIn(1_000_000L, MAX_DECODE_PIXELS)
+    }
+
+    fun reencodeForPdf(bitmap: Bitmap, jpegQuality: Int): Bitmap {
+        val baos = ByteArrayOutputStream()
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(40, 100), baos)) {
+            return bitmap
+        }
+        val bytes = baos.toByteArray()
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return bitmap
+        if (decoded !== bitmap && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+        return decoded
+    }
+
+    fun writeJpegFile(target: File, bitmap: Bitmap, quality: Int = 92) {
+        target.parentFile?.mkdirs()
+        target.outputStream().use { out ->
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 100), out)) {
+                error("Failed to compress JPEG image")
+            }
+            out.flush()
+        }
+        if (!target.exists() || target.length() == 0L) {
+            target.delete()
+            error("Written image file is empty")
+        }
+    }
+
     fun atomicWriteJpeg(target: File, bitmap: Bitmap, quality: Int = 92) {
         target.parentFile?.mkdirs()
         val temp = File(target.parentFile, "${target.name}.tmp.jpg")
         try {
-            temp.outputStream().use { out ->
-                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 100), out)) {
-                    error("Failed to compress JPEG image")
-                }
-                out.flush()
-            }
-            if (!temp.exists() || temp.length() == 0L) {
-                error("Written image file is empty")
-            }
-            if (target.exists() && !target.delete()) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            } else if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
+            writeJpegFile(temp, bitmap, quality)
+            replaceFileSafely(temp, target)
         } catch (t: Throwable) {
             temp.delete()
             throw t
+        }
+    }
+
+    fun replaceFileSafely(source: File, destination: File) {
+        destination.parentFile?.mkdirs()
+        if (destination.exists()) {
+            val backup = File(destination.parentFile, "${destination.name}.swap.bak")
+            backup.delete()
+            if (!destination.renameTo(backup)) {
+                destination.copyTo(backup, overwrite = true)
+                destination.delete()
+            }
+            try {
+                if (!source.renameTo(destination)) {
+                    source.copyTo(destination, overwrite = true)
+                    source.delete()
+                }
+                backup.delete()
+            } catch (t: Throwable) {
+                if (!destination.exists() && backup.exists()) {
+                    backup.renameTo(destination)
+                }
+                throw t
+            }
+        } else {
+            if (!source.renameTo(destination)) {
+                source.copyTo(destination, overwrite = true)
+                source.delete()
+            }
         }
     }
 
@@ -153,6 +253,26 @@ internal object ImageProcessor {
         return combined
     }
 
+    fun renderEditedAndLabeledToTemp(
+        context: Context,
+        original: File,
+        targetOutput: File,
+        label: String,
+        edits: PageEditParams = PageEditParams(),
+        jpegQuality: Int = 92,
+        maxDimension: Int = MAX_WORKING_DIMENSION
+    ): File {
+        targetOutput.parentFile?.mkdirs()
+        val temp = File(targetOutput.parentFile, "${targetOutput.name}.${System.nanoTime()}.tmp.jpg")
+        try {
+            renderEditedAndLabeledInternal(context, original, temp, label, edits, jpegQuality, maxDimension)
+            return temp
+        } catch (t: Throwable) {
+            temp.delete()
+            throw t
+        }
+    }
+
     fun renderEditedAndLabeled(
         context: Context,
         original: File,
@@ -161,6 +281,24 @@ internal object ImageProcessor {
         edits: PageEditParams = PageEditParams(),
         jpegQuality: Int = 92,
         maxDimension: Int = MAX_WORKING_DIMENSION
+    ) {
+        val temp = renderEditedAndLabeledToTemp(context, original, output, label, edits, jpegQuality, maxDimension)
+        try {
+            replaceFileSafely(temp, output)
+        } catch (t: Throwable) {
+            temp.delete()
+            throw t
+        }
+    }
+
+    private fun renderEditedAndLabeledInternal(
+        context: Context,
+        original: File,
+        output: File,
+        label: String,
+        edits: PageEditParams,
+        jpegQuality: Int,
+        maxDimension: Int
     ) {
         val params = edits.normalized()
         val source = decodeSampledBitmap(original, maxDimension)
@@ -176,15 +314,15 @@ internal object ImageProcessor {
                 working = rotated
             }
 
-            val left = (working.width * params.cropLeft).roundToInt().coerceIn(0, working.width - 16)
-            val top = (working.height * params.cropTop).roundToInt().coerceIn(0, working.height - 16)
+            val left = (working.width * params.cropLeft).roundToInt().coerceIn(0, (working.width - 16).coerceAtLeast(0))
+            val top = (working.height * params.cropTop).roundToInt().coerceIn(0, (working.height - 16).coerceAtLeast(0))
             val rightCut = (working.width * params.cropRight).roundToInt()
             val bottomCut = (working.height * params.cropBottom).roundToInt()
             val cropW = (working.width - left - rightCut).coerceAtLeast(16)
             val cropH = (working.height - top - bottomCut).coerceAtLeast(16)
             if (left > 0 || top > 0 || cropW < working.width || cropH < working.height) {
-                val safeW = cropW.coerceAtMost(working.width - left)
-                val safeH = cropH.coerceAtMost(working.height - top)
+                val safeW = cropW.coerceAtMost((working.width - left).coerceAtLeast(1))
+                val safeH = cropH.coerceAtMost((working.height - top).coerceAtLeast(1))
                 val cropped = Bitmap.createBitmap(working, left, top, safeW, safeH)
                 if (cropped !== working && working !== source) working.recycle()
                 working = cropped
@@ -198,7 +336,7 @@ internal object ImageProcessor {
             drawPaperLabel(context, canvas, label)
 
             try {
-                atomicWriteJpeg(output, result, jpegQuality)
+                writeJpegFile(output, result, jpegQuality)
             } finally {
                 if (!result.isRecycled) result.recycle()
             }
@@ -238,14 +376,16 @@ internal object ImageProcessor {
                 val isTemp = f.isFile && (
                     f.name.endsWith(".tmp.jpg") ||
                         f.name.endsWith(".tmp.pdf") ||
-                        f.name.endsWith(".tmp.zip")
+                        f.name.endsWith(".tmp.zip") ||
+                        f.name.endsWith(".bak")
                     )
                 if (isTemp && (now - f.lastModified() > staleMs)) {
                     f.delete()
                 }
             }
         }
-        // Clear stale trash from previous sessions
+        // Clear stale trash and backup staging from previous sessions (keep pending_scans intact).
         File(cacheDir, "trash").deleteRecursively()
+        File(cacheDir, "backup_staging").deleteRecursively()
     }
 }

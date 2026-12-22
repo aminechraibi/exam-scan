@@ -26,7 +26,10 @@ data class ExamEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index("examId")]
+    indices = [
+        Index("examId"),
+        Index(value = ["examId", "paperNumber"], unique = true)
+    ]
 )
 data class PaperEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

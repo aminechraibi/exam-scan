@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [ExamEntity::class, PaperEntity::class, PageEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -37,12 +37,43 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Ensure existing data cannot violate the new unique (examId, paperNumber) constraint.
+                val updates = mutableListOf<Pair<Long, Int>>()
+                val maxByExam = mutableMapOf<Long, Int>()
+                val usedByExam = mutableMapOf<Long, MutableSet<Int>>()
+                db.query("SELECT `id`, `examId`, `paperNumber` FROM `papers` ORDER BY `examId` ASC, `paperNumber` ASC, `id` ASC").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val examId = cursor.getLong(1)
+                        val number = cursor.getInt(2)
+                        val currentMax = maxByExam[examId] ?: 0
+                        if (number > currentMax) maxByExam[examId] = number
+                        val used = usedByExam.getOrPut(examId) { mutableSetOf() }
+                        if (!used.add(number)) {
+                            val next = (maxByExam[examId] ?: 0) + 1
+                            maxByExam[examId] = next
+                            used.add(next)
+                            updates += id to next
+                        }
+                    }
+                }
+                updates.forEach { (paperId, newNumber) ->
+                    db.execSQL("UPDATE `papers` SET `paperNumber` = ? WHERE `id` = ?", arrayOf(newNumber, paperId))
+                }
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_papers_examId_paperNumber` ON `papers` (`examId`, `paperNumber`)"
+                )
+            }
+        }
+
         fun create(context: Context): AppDatabase = Room.databaseBuilder(
             context,
             AppDatabase::class.java,
             "exam_scan.db"
         )
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .build()
     }
 }

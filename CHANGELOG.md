@@ -4,6 +4,30 @@ All notable changes to ExamScan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-22
+
+### Added
+- Full portable ZIP backup and restore (alongside lightweight JSON metadata backup) bundling unmodified original scans, labeled pages, edit metadata, and app settings with SHA-256 verification, entry/size limits, and safe path validation before restore.
+- Persistent scanner request store and recoverable staged scan batch banner so interrupted or failed single, bulk, retake, and insert scan results are never silently discarded across activity recreation or process death.
+- Explicit confirmation dialogs before merging papers or moving a page between papers.
+- Room database schema v3 with `MIGRATION_2_3` deduplicating any legacy duplicate `(examId, paperNumber)` entries and enforcing a unique composite index.
+- Automatic, pixel-preserving SHA-256 hash backfill for legacy pages missing `contentHash`.
+- Restored Android emulator instrumented testing (`instrumented-tests` job) in `.github/workflows/release.yml`, gated alongside unit tests, lint, and R8 checks before publishing signed releases.
+- Regression tests covering A4 PDF page sizing, strict missing/corrupt export failure, `v2 -> v3` migration, Undo paper-number collision handling, persistent scan recovery, legacy hash backfill, edit failure rollback, filtered reorder safety, full ZIP backup/restore round trips, invalid ZIP rejection, rotated crop geometry, and disabled cloud backups.
+
+### Changed
+- Standardized PDF export page dimensions to A4 (`595 x 842` pt) independently of JPEG quality presets.
+- Updated image decoding to enforce a heap-aware decoded pixel budget and sized Coil image requests explicitly for lower memory usage.
+- Disabled Android cloud backups and device transfers (`allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml`).
+- Updated diagnostics file writes to use atomic temp-file swaps while preserving the private, deduplicated 500 KB cap.
+
+### Fixed
+- Made database and filesystem mutations serialized (`Mutex`), non-cancellable at commit points, and staged via temporary files and swap backups so previous valid images are never overwritten or deleted before replacements are safely committed.
+- Fixed Undo paper restoration to assign a unique paper number when the original number was reused, and scoped Undo Snackbar dismissal so dismissing a stale Snackbar cannot clear a newer Undo action.
+- Fixed paper reordering under active filters/search by disabling reorder when filtered and swapping within the full custom-order list.
+- Fixed image editor crop coordinates to align strictly with actual rotated image bounds, stabilized crop drag gestures using `rememberUpdatedState` + `pointerInput(Unit)` with corner and edge handles, clipped non-crop previews to match saved output, and preserved existing page edits when opening the editor.
+- Fixed exports to fail cleanly instead of silently skipping missing or corrupted pages, and verified full ZIP entry decompression during validation.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added

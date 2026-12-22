@@ -81,19 +81,33 @@
 
     <!-- Backup & Data -->
     <string name="settings_data_backup">Data &amp; Backup</string>
-    <string name="backup_export_title">Export JSON backup</string>
-    <string name="backup_export_desc">Save exam folders, paper metadata, and settings. Scan JPEG files are exported as PDF or ZIP per exam.</string>
-    <string name="backup_restore_title">Restore JSON backup</string>
-    <string name="backup_restore_desc">Validate and import exam metadata and settings from a backup file.</string>
+    <string name="backup_export_title">Export JSON metadata</string>
+    <string name="backup_export_zip_title">Export full ZIP backup</string>
+    <string name="backup_export_desc">Export a full portable ZIP with original scans, labeled pages, edit settings, and preferences, or a lightweight JSON metadata backup.</string>
+    <string name="backup_restore_title">Restore backup (ZIP / JSON)</string>
+    <string name="backup_restore_desc">Validate and import a full portable ZIP backup or a JSON metadata backup.</string>
     <string name="backup_clear_all_title">Clear all local data</string>
     <string name="backup_clear_all_desc">Delete all exams, scanned images, and cached exports from this device.</string>
     <string name="backup_clear_confirm_title">Clear all ExamScan data?</string>
     <string name="backup_clear_confirm_body">This permanently removes every exam folder, scanned paper, page image, and cached export stored on this device.</string>
     <string name="backup_exported_msg">Backup saved successfully.</string>
     <string name="backup_restored_msg">Backup restored (%1$d exams).</string>
+    <string name="backup_restored_full_msg">Backup restored (%1$d exams, %2$d images).</string>
     <string name="backup_cleared_msg">All local exam data cleared.</string>
     <string name="backup_failed_msg">Backup error: %1$s</string>
     <string name="restore_failed_msg">Restore failed: %1$s</string>
+
+    <!-- Scan Recovery & Confirmations -->
+    <string name="scan_recovery_title">Unfinished scan ready to recover</string>
+    <string name="scan_recovery_body">%1$d scanned page(s) are safely stored and waiting to be saved.</string>
+    <string name="scan_recovery_retry">Save now</string>
+    <string name="scan_recovery_discard">Discard</string>
+    <string name="merge_confirm_title">Merge %1$d papers?</string>
+    <string name="merge_confirm_body">This combines pages from multiple submissions into one paper and updates page labels. Check that all selected papers belong to the same submission before continuing.</string>
+    <string name="merge_confirm_action">Merge papers</string>
+    <string name="move_confirm_title">Move page to another paper?</string>
+    <string name="move_confirm_body">Move page %1$d from %2$s to %3$s? Both papers will be relabeled.</string>
+    <string name="move_confirm_action">Move page</string>
 
     <!-- Diagnostics -->
     <string name="diagnostics_title">Diagnostics</string>
