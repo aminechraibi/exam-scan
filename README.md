@@ -14,7 +14,7 @@ No accounts, no servers, and no `INTERNET` permission requested by the app.
 ## Core Features
 
 - **Exam Folder Management**: Create exam folders with a name, date (defaults to today), and expected pages per paper (1–50).
-- **Single & Continuous Bulk Scanning**: Scan an exact page limit per paper or scan continuously with progress indicators, pre-operation storage checks, atomic JPEG writes, serialized mutations, persistent scan request recovery across activity recreation, and recoverable staged batches on interruption.
+- **Single & Continuous Bulk Scanning**: Scan an exact page limit per paper or scan continuously with progress indicators, pre-operation storage checks, immutable versioned image staging, serialized mutations, persistent scan request recovery across activity recreation, and idempotent recoverable staged batches (Room `processed_scan_batches`).
 - **Paper Management & Duplicate Detection**: Search papers by number or custom display name, filter (`All`, `Complete`, `Incomplete`, `Excess`, `Duplicates`), sort (`Newest`, `Paper number`, `Custom order`, `Most/Fewest pages`), view live exam statistics, batch select, rename, reorder, merge (with confirmation), split, and move pages between papers (with confirmation) with collision-safe **Undo** support.
 - **SHA-256 Duplicate Alerts**: Automatically flags identical scanned images across an exam and safely backfills missing hashes for legacy pages without altering image pixels.
 - **Clean Original + Labeled Copies**: Each scanned page stores an unmodified local copy of the JPEG returned by ML Kit (`*_original.jpg`) alongside a separate labeled JPEG stamped with `Paper N` only in the top-left corner.
@@ -29,7 +29,7 @@ Open the **Settings** gear icon from the home screen or an exam screen to config
 
 - **Appearance**: Switch between **Light** (default), **Dark**, and **System** themes, persisted with Jetpack DataStore Preferences.
 - **Defaults**: Pre-set default pages per paper and the default image filter used in the page editor.
-- **Data & Backup**: Export a full portable **ZIP backup** (original scans, labeled pages, edit metadata, and settings with SHA-256 validation) or a lightweight **JSON metadata backup** via Storage Access Framework, restore either format automatically after validation, or clear all local data with confirmation. Android cloud backup and device transfer are disabled (`allowBackup="false"`).
+- **Data & Backup**: Export a full portable **ZIP backup** (original scans, labeled pages, edit metadata, and settings with SHA-256 validation) or a lightweight **JSON metadata backup** via Storage Access Framework, restore either format automatically after validation with explicit conflict handling (import as copy, skip existing, or cancel), or clear all local data with confirmation. Android cloud backup and device transfer are disabled (`allowBackup="false"`).
 - **Diagnostics**: Opt-in, local-only diagnostic logging (disabled by default) with a strict **500 KB** size limit, automatic deduplication (occurrence counts + first/last timestamps), a foreground-only stall watchdog, and actions to **View**, **Copy**, **Save**, **Share**, or **Clear** reports.
 - **About**: Displays the actual app name and version from Android `PackageManager`, minimum Android version, and links to the repository and releases.
 - **Support**: Optional Ko-fi link opened externally via `Intent.ACTION_VIEW` with graceful fallback if no browser is installed.
@@ -38,8 +38,8 @@ Open the **Settings** gear icon from the home screen or an exam screen to config
 
 Download the latest signed APK from [GitHub Releases](https://github.com/aminechraibi/exam-scan/releases).
 
-- **Current version in source**: `1.3.0` (`versionCode 11`) — expected release artifact: `exam-scan-v1.3.0-release.apk` (with matching `.sha256` checksum file).
-- **Latest published release on GitHub**: `v1.0.7` (`ExamScan-v1.0.7.apk`) — the workflow automatically publishes `exam-scan-v1.3.0-release.apk` once pushed to `main` with valid signing secrets.
+- **Current version in source**: `1.3.1` (`versionCode 12`) — expected release artifact: `exam-scan-v1.3.1-release.apk` (with matching `.sha256` checksum file).
+- **Latest published release on GitHub**: `v1.0.7` (`ExamScan-v1.0.7.apk`) — the workflow automatically publishes `exam-scan-v1.3.1-release.apk` once pushed to `main` with valid signing secrets.
 - **Minimum Android version**: Android 6.0 (API 23) or newer, with Google Play services for ML Kit Document Scanner.
 
 ### Install on Android
@@ -52,18 +52,18 @@ Download the latest signed APK from [GitHub Releases](https://github.com/aminech
 
 **Linux:**
 ```bash
-sha256sum -c exam-scan-v1.3.0-release.apk.sha256
+sha256sum -c exam-scan-v1.3.1-release.apk.sha256
 ```
 
 **macOS:**
 ```bash
-shasum -a 256 -c exam-scan-v1.3.0-release.apk.sha256
+shasum -a 256 -c exam-scan-v1.3.1-release.apk.sha256
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Get-FileHash .\exam-scan-v1.3.0-release.apk -Algorithm SHA256
-Get-Content .\exam-scan-v1.3.0-release.apk.sha256
+Get-FileHash .\exam-scan-v1.3.1-release.apk -Algorithm SHA256
+Get-Content .\exam-scan-v1.3.1-release.apk.sha256
 ```
 
 ## Important ML Kit Note
@@ -76,7 +76,7 @@ ML Kit Document Scanner returns a processed document JPEG and does not expose th
 - **No App-Declared Network Permissions**: ExamScan's own `AndroidManifest.xml` requests **no** `INTERNET` or broad storage permissions. Exported files and backups use `FileProvider` and Storage Access Framework (SAF). Note that the bundled Google Play services ML Kit dependency merges `INTERNET` and `ACCESS_NETWORK_STATE` into the final manifest for dynamic scanner module delivery.
 - **No Embedded API Keys**: No developer-owned API keys or credentials are hardcoded or bundled in the APK.
 - **Sanitized Diagnostics**: Disabled by default. Logs redact URIs, file paths, and common credential patterns, omit exam names and scan images, deduplicate repeated errors, and enforce a strict 500 KB cap.
-- **Validated Backups & No Cloud Backup**: Android cloud backup/transfer is disabled (`allowBackup="false"`, `data_extraction_rules.xml`). Portable ZIP backups validate entry paths, entry/size limits, image readability, and SHA-256 checksums before restoring; JSON backups enforce a 5 MB limit, validate schema version and field ranges, and reject credential-like keys.
+- **Validated Backups & No Cloud Backup**: Android cloud backup/transfer is disabled (`allowBackup="false"`, `data_extraction_rules.xml`). Portable ZIP backups validate entry paths, entry/size limits, image readability, and SHA-256 checksums before restoring, check real uncompressed storage requirements, handle exam conflicts explicitly, and never delete restored images on post-commit settings errors; JSON backups enforce a 5 MB limit, validate schema version and field ranges, and reject credential-like keys. Room database schemas `1.json` through `4.json` are versioned under `app/schemas/`.
 
 ## Technology Stack
 

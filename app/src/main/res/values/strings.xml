@@ -93,6 +93,12 @@
     <string name="backup_exported_msg">Backup saved successfully.</string>
     <string name="backup_restored_msg">Backup restored (%1$d exams).</string>
     <string name="backup_restored_full_msg">Backup restored (%1$d exams, %2$d images).</string>
+    <string name="backup_restored_skipped_msg">Skipped %1$d existing exam(s).</string>
+    <string name="backup_restored_renamed_msg">Renamed %1$d conflicting exam(s).</string>
+    <string name="backup_conflict_title">Existing exam conflict</string>
+    <string name="backup_conflict_body">These exams already exist: %1$s. Choose how to proceed.</string>
+    <string name="backup_conflict_rename">Import as copy</string>
+    <string name="backup_conflict_skip">Skip existing</string>
     <string name="backup_cleared_msg">All local exam data cleared.</string>
     <string name="backup_failed_msg">Backup error: %1$s</string>
     <string name="restore_failed_msg">Restore failed: %1$s</string>

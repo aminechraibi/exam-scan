@@ -154,7 +154,7 @@ class ExamManagementRobolectricTest {
         helper.writableDatabase.close()
 
         val migrated = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
         try {
@@ -202,7 +202,7 @@ class ExamManagementRobolectricTest {
         helper.writableDatabase.close()
 
         val migrated = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
         try {
@@ -221,6 +221,7 @@ class ExamManagementRobolectricTest {
             migrated.close()
             context.deleteDatabase(dbName)
         }
+        Unit
     }
 
     @Test
@@ -274,7 +275,9 @@ class ExamManagementRobolectricTest {
         assertEquals(1, db.pageDao().getForPaper(pId).size)
         assertTrue(repo.undo(pageSnap))
         assertEquals(2, db.pageDao().getForPaper(pId).size)
-        assertTrue(File(page.originalPath).isFile)
+        val restoredPage = db.pageDao().get(page.id)!!
+        assertTrue(File(restoredPage.originalPath).isFile)
+        assertTrue(File(restoredPage.labeledPath).isFile)
 
         val paper = db.paperDao().get(pId)!!
         val paperSnap = repo.deletePaperWithUndo(paper)
@@ -380,7 +383,11 @@ class ExamManagementRobolectricTest {
             writeText("remove")
             setLastModified(System.currentTimeMillis() - 120_000L)
         }
-        ImageProcessor.cleanupStaleTempFiles(context.filesDir, context.cacheDir)
+        ImageProcessor.cleanupStaleTempFiles(
+            context.filesDir,
+            context.cacheDir,
+            referencedPaths = setOf(realFile.absolutePath)
+        )
         assertTrue(realFile.exists())
         assertFalse(staleTmp.exists())
     }

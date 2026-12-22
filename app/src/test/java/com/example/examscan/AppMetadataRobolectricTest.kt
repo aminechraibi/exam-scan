@@ -19,8 +19,8 @@ class AppMetadataRobolectricTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val info = AppMetadata.read(context)
         assertTrue(info.appName.isNotBlank())
-        assertEquals("1.3.0-debug", info.versionName)
-        assertEquals(11L, info.versionCode)
+        assertEquals("1.3.1-debug", info.versionName)
+        assertEquals(12L, info.versionCode)
     }
 
     @Test

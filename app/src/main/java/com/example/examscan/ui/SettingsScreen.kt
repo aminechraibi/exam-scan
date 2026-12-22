@@ -3,6 +3,7 @@ package com.example.examscan.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -83,6 +84,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.example.examscan.R
 import com.example.examscan.data.AppSettings
+import com.example.examscan.data.BackupConflictException
+import com.example.examscan.data.BackupConflictPolicy
 import com.example.examscan.data.ThemeMode
 import com.example.examscan.diagnostics.DiagnosticCategory
 import com.example.examscan.diagnostics.Diagnostics
@@ -110,6 +113,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     var viewerText by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var backupProgress by remember { mutableStateOf<BusyProgress?>(null) }
+    var pendingRestoreConflict by remember { mutableStateOf<Pair<Uri, List<String>>?>(null) }
 
     val noBrowserMessage = stringResource(R.string.error_no_browser)
     val backupExportedMsg = stringResource(R.string.backup_exported_msg)
@@ -163,35 +167,49 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
         }
     }
 
+    fun runRestore(uri: Uri, policy: BackupConflictPolicy) {
+        scope.launch {
+            backupProgress = BusyProgress("Validating and restoring backup…")
+            try {
+                val summary = vm.restoreBackup(uri, policy) { cur, total ->
+                    backupProgress = BusyProgress("Restoring scan $cur/$total…", cur, total)
+                }
+                val parts = mutableListOf<String>()
+                parts += if (summary.imagesRestored > 0) {
+                    context.getString(
+                        R.string.backup_restored_full_msg,
+                        summary.examsRestored,
+                        summary.imagesRestored
+                    )
+                } else {
+                    context.getString(R.string.backup_restored_msg, summary.examsRestored)
+                }
+                if (summary.examsRenamed > 0) {
+                    parts += context.getString(R.string.backup_restored_renamed_msg, summary.examsRenamed)
+                }
+                if (summary.examsSkipped > 0) {
+                    parts += context.getString(R.string.backup_restored_skipped_msg, summary.examsSkipped)
+                }
+                summary.settingsWarning?.let { parts += it }
+                snackbarHost.showSnackbar(parts.joinToString(" "))
+            } catch (conflict: BackupConflictException) {
+                pendingRestoreConflict = uri to conflict.conflictingExams
+            } catch (it: Throwable) {
+                Diagnostics.log(DiagnosticCategory.STORAGE, "backup_restore_failed", error = it)
+                snackbarHost.showSnackbar(
+                    context.getString(R.string.restore_failed_msg, it.message ?: "Invalid file")
+                )
+            } finally {
+                backupProgress = null
+            }
+        }
+    }
+
     val restoreBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                backupProgress = BusyProgress("Validating and restoring backup…")
-                try {
-                    val summary = vm.restoreBackup(uri) { cur, total ->
-                        backupProgress = BusyProgress("Restoring scan $cur/$total…", cur, total)
-                    }
-                    val msg = if (summary.imagesRestored > 0) {
-                        context.getString(
-                            R.string.backup_restored_full_msg,
-                            summary.examsRestored,
-                            summary.imagesRestored
-                        )
-                    } else {
-                        context.getString(R.string.backup_restored_msg, summary.examsRestored)
-                    }
-                    snackbarHost.showSnackbar(msg)
-                } catch (it: Throwable) {
-                    Diagnostics.log(DiagnosticCategory.STORAGE, "backup_restore_failed", error = it)
-                    snackbarHost.showSnackbar(
-                        context.getString(R.string.restore_failed_msg, it.message ?: "Invalid file")
-                    )
-                } finally {
-                    backupProgress = null
-                }
-            }
+            runRestore(uri, BackupConflictPolicy.FAIL)
         }
     }
 
@@ -728,6 +746,39 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                 ) {
                     Text(stringResource(R.string.action_copy))
+                }
+            }
+        )
+    }
+
+    pendingRestoreConflict?.let { (conflictUri, names) ->
+        AlertDialog(
+            onDismissRequest = { pendingRestoreConflict = null },
+            title = { Text(stringResource(R.string.backup_conflict_title)) },
+            text = { Text(stringResource(R.string.backup_conflict_body, names.joinToString(", "))) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRestoreConflict = null
+                        runRestore(conflictUri, BackupConflictPolicy.RENAME_DUPLICATES)
+                    }
+                ) {
+                    Text(stringResource(R.string.backup_conflict_rename))
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            pendingRestoreConflict = null
+                            runRestore(conflictUri, BackupConflictPolicy.SKIP_EXISTING)
+                        }
+                    ) {
+                        Text(stringResource(R.string.backup_conflict_skip))
+                    }
+                    TextButton(onClick = { pendingRestoreConflict = null }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
                 }
             }
         )

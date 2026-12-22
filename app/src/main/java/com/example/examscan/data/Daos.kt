@@ -3,6 +3,7 @@ package com.example.examscan.data
 import androidx.room.Dao
 import androidx.room.Delete
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
@@ -98,6 +99,9 @@ interface PageDao {
     )
     suspend fun getDuplicateHashesForExam(examId: Long): List<String>
 
+    @Query("SELECT originalPath FROM pages UNION SELECT labeledPath FROM pages")
+    suspend fun getAllFilePaths(): List<String>
+
     @Insert
     suspend fun insert(page: PageEntity): Long
 
@@ -106,4 +110,16 @@ interface PageDao {
 
     @Delete
     suspend fun delete(page: PageEntity)
+}
+
+@Dao
+interface ProcessedScanBatchDao {
+    @Query("SELECT * FROM processed_scan_batches WHERE batchId = :batchId")
+    suspend fun get(batchId: String): ProcessedScanBatchEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(entry: ProcessedScanBatchEntity)
+
+    @Query("DELETE FROM processed_scan_batches")
+    suspend fun deleteAll()
 }

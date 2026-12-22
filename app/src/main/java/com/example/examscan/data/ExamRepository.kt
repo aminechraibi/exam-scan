@@ -48,20 +48,18 @@ data class TrashedPage(
     val trashedLabeled: File
 )
 
-private data class StagedSwap(
-    val destination: File,
-    val stagedNew: File,
-    val backupOld: File?
-)
-
 class ExamRepository(
     private val context: Context,
     private val exams: ExamDao,
     private val papers: PaperDao,
     private val pages: PageDao,
-    private val database: AppDatabase? = null
+    private val database: AppDatabase? = null,
+    private val processedBatches: ProcessedScanBatchDao? = database?.processedScanBatchDao(),
+    val mutationMutex: Mutex = Mutex()
 ) {
-    private val mutationMutex = Mutex()
+    internal var afterDbCommitHookForTest: ((operation: String) -> Unit)? = null
+    internal var beforeCopyAndLabelHookForTest: ((callIndex: Int) -> Unit)? = null
+    private var copyCallCounter = 0
 
     companion object {
         // Standard A4 dimensions in PDF points (72 dpi). Independent of image quality presets.
@@ -105,26 +103,11 @@ class ExamRepository(
 
     suspend fun deleteExam(e: ExamEntity) = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
-            val allPapers = papers.getForExam(e.id)
-            val allPages = allPapers.flatMap { it.pages }
-            val trashDir = File(context.cacheDir, "trash/exam_${System.nanoTime()}").apply { mkdirs() }
-            val staged = mutableListOf<Pair<File, File>>()
-            try {
-                allPages.forEach { pg ->
-                    stageMoveToTrash(File(pg.originalPath), trashDir, "pg_${pg.id}_orig.jpg")?.let { staged += it }
-                    stageMoveToTrash(File(pg.labeledPath), trashDir, "pg_${pg.id}_lab.jpg")?.let { staged += it }
-                }
-                withContext(NonCancellable) {
-                    runInTx { exams.delete(e) }
-                    deleteExamFiles(e.id)
-                    trashDir.deleteRecursively()
-                }
-            } catch (t: Throwable) {
-                withContext(NonCancellable) {
-                    restoreStagedMoves(staged)
-                    trashDir.deleteRecursively()
-                }
-                throw t
+            // Commit DB deletion FIRST so process kill before commit never removes referenced images.
+            withContext(NonCancellable) {
+                runInTx { exams.delete(e) }
+                afterDbCommitHookForTest?.invoke("deleteExam")
+                deleteExamFiles(e.id)
             }
         }
     }
@@ -132,24 +115,14 @@ class ExamRepository(
     suspend fun deletePaper(p: PaperEntity) = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             val paperPages = pages.getForPaper(p.id)
-            val trashDir = File(context.cacheDir, "trash/paper_${System.nanoTime()}").apply { mkdirs() }
-            val staged = mutableListOf<Pair<File, File>>()
-            try {
+            withContext(NonCancellable) {
+                runInTx { papers.delete(p) }
+                afterDbCommitHookForTest?.invoke("deletePaper")
                 paperPages.forEach { pg ->
-                    stageMoveToTrash(File(pg.originalPath), trashDir, "pg_${pg.id}_orig.jpg")?.let { staged += it }
-                    stageMoveToTrash(File(pg.labeledPath), trashDir, "pg_${pg.id}_lab.jpg")?.let { staged += it }
+                    runCatching { File(pg.originalPath).delete() }
+                    runCatching { File(pg.labeledPath).delete() }
                 }
-                withContext(NonCancellable) {
-                    runInTx { papers.delete(p) }
-                    trashDir.deleteRecursively()
-                    pruneEmptyParentDirs(paperPages.map { File(it.originalPath).parentFile })
-                }
-            } catch (t: Throwable) {
-                withContext(NonCancellable) {
-                    restoreStagedMoves(staged)
-                    trashDir.deleteRecursively()
-                }
-                throw t
+                pruneEmptyParentDirs(paperPages.flatMap { listOf(File(it.originalPath).parentFile, File(it.labeledPath).parentFile) })
             }
         }
     }
@@ -161,9 +134,12 @@ class ExamRepository(
         withContext(Dispatchers.IO) {
             mutationMutex.withLock {
                 val trashDir = File(context.cacheDir, "trash/batch_${System.nanoTime()}").apply { mkdirs() }
-                val staged = mutableListOf<Pair<File, File>>()
                 val trashedItems = mutableListOf<TrashedPaper>()
+                val oldFilesToDelete = mutableListOf<File>()
+                var dbCommitted = false
                 try {
+                    // COPY (never move) files into trash before DB commit so process kill before commit
+                    // leaves all DB-referenced images intact on disk.
                     targets.forEach { paper ->
                         val currentPages = pages.getForPaper(paper.id)
                         val trashedPages = currentPages.map { pg ->
@@ -172,12 +148,12 @@ class ExamRepository(
                             val origFile = File(pg.originalPath)
                             val labFile = File(pg.labeledPath)
                             if (origFile.isFile) {
-                                moveFile(origFile, o)
-                                staged += origFile to o
+                                copyFileVerified(origFile, o)
+                                oldFilesToDelete += origFile
                             }
                             if (labFile.isFile) {
-                                moveFile(labFile, l)
-                                staged += labFile to l
+                                copyFileVerified(labFile, l)
+                                oldFilesToDelete += labFile
                             }
                             TrashedPage(pg, o, l)
                         }
@@ -187,6 +163,10 @@ class ExamRepository(
                         runInTx {
                             targets.forEach { paper -> papers.delete(paper) }
                         }
+                        dbCommitted = true
+                        afterDbCommitHookForTest?.invoke("deletePapersWithUndo")
+                        oldFilesToDelete.forEach { runCatching { it.delete() } }
+                        pruneEmptyParentDirs(oldFilesToDelete.map { it.parentFile })
                     }
                     val label = if (targets.size == 1) {
                         "Deleted ${targets.first().effectiveTitle()}"
@@ -195,9 +175,10 @@ class ExamRepository(
                     }
                     UndoSnapshot.DeletedPapers(label = label, items = trashedItems)
                 } catch (t: Throwable) {
-                    withContext(NonCancellable) {
-                        restoreStagedMoves(staged)
-                        trashDir.deleteRecursively()
+                    if (!dbCommitted) {
+                        withContext(NonCancellable) {
+                            trashDir.deleteRecursively()
+                        }
                     }
                     throw t
                 }
@@ -207,7 +188,10 @@ class ExamRepository(
     suspend fun clearAllData() = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             withContext(NonCancellable) {
-                exams.deleteAll()
+                runInTx {
+                    exams.deleteAll()
+                    processedBatches?.deleteAll()
+                }
                 File(context.filesDir, "scans").deleteRecursively()
                 File(context.cacheDir, "exports").deleteRecursively()
                 File(context.cacheDir, "trash").deleteRecursively()
@@ -219,18 +203,25 @@ class ExamRepository(
     suspend fun addSinglePaper(
         examId: Long,
         uris: List<Uri>,
+        batchId: String? = null,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Long = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
-            addSinglePaperLocked(examId, uris, onProgress)
+            addSinglePaperLocked(examId, uris, batchId, onProgress)
         }
     }
 
     private suspend fun addSinglePaperLocked(
         examId: Long,
         uris: List<Uri>,
+        batchId: String? = null,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Long {
+        if (!batchId.isNullOrBlank()) {
+            processedBatches?.get(batchId)?.let { existing ->
+                return existing.targetId
+            }
+        }
         val expected = exams.get(examId)?.pagesPerPaper ?: error("Exam not found")
         require(uris.isNotEmpty()) { "A paper must contain at least one page" }
         require(uris.size <= expected) { "Paper is limited to $expected page(s)" }
@@ -245,16 +236,28 @@ class ExamRepository(
         val n = nextUniquePaperNumberLocked(examId)
         val order = papers.nextSortOrder(examId)
         val savedFiles = mutableListOf<SavedPageFiles>()
+        val allCreatedFiles = mutableListOf<File>()
+        var dbCommitted = false
         try {
             // Prepare and validate all page files BEFORE creating database rows.
             uris.forEachIndexed { i, u ->
                 val saved = copyAndLabel(u, examId, n, i + 1)
+                allCreatedFiles += File(saved.originalPath)
+                allCreatedFiles += File(saved.labeledPath)
                 savedFiles += saved
                 onProgress(i + 1, uris.size)
             }
+            var alreadyProcessedTarget: Long? = null
             val pid = withContext(NonCancellable) {
                 var insertedPaperId = 0L
                 runInTx {
+                    if (!batchId.isNullOrBlank()) {
+                        val existing = processedBatches?.get(batchId)
+                        if (existing != null) {
+                            alreadyProcessedTarget = existing.targetId
+                            return@runInTx
+                        }
+                    }
                     insertedPaperId = papers.insert(PaperEntity(examId = examId, paperNumber = n, sortOrder = order))
                     savedFiles.forEachIndexed { i, saved ->
                         pages.insert(
@@ -267,8 +270,29 @@ class ExamRepository(
                             )
                         )
                     }
+                    if (!batchId.isNullOrBlank()) {
+                        processedBatches?.insert(
+                            ProcessedScanBatchEntity(
+                                batchId = batchId,
+                                kind = PendingScanKind.SINGLE.name,
+                                examId = examId,
+                                targetId = insertedPaperId,
+                                resultSummary = "Saved ${uris.size} page(s)"
+                            )
+                        )
+                    }
                 }
-                insertedPaperId
+                if (alreadyProcessedTarget == null) {
+                    dbCommitted = true
+                    afterDbCommitHookForTest?.invoke("addSinglePaper")
+                }
+                alreadyProcessedTarget ?: insertedPaperId
+            }
+            if (alreadyProcessedTarget != null) {
+                withContext(NonCancellable) {
+                    allCreatedFiles.forEach { it.delete() }
+                    pruneEmptyParentDirs(allCreatedFiles.map { it.parentFile })
+                }
             }
             Diagnostics.operationFinished(
                 DiagnosticCategory.STORAGE,
@@ -286,10 +310,11 @@ class ExamRepository(
                 mapOf("page_count" to uris.size),
                 failure
             )
-            withContext(NonCancellable) {
-                val createdFiles = savedFiles.flatMap { listOf(File(it.originalPath), File(it.labeledPath)) }
-                createdFiles.forEach { it.delete() }
-                pruneEmptyParentDirs(createdFiles.map { it.parentFile })
+            if (!dbCommitted) {
+                withContext(NonCancellable) {
+                    allCreatedFiles.forEach { it.delete() }
+                    pruneEmptyParentDirs(allCreatedFiles.map { it.parentFile })
+                }
             }
             throw failure
         }
@@ -299,11 +324,18 @@ class ExamRepository(
         examId: Long,
         pagesPerPaper: Int,
         uris: List<Uri>,
+        batchId: String? = null,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): List<Long> = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             require(pagesPerPaper > 0) { "Pages per paper must be greater than zero" }
             if (uris.isEmpty()) return@withLock emptyList()
+            if (!batchId.isNullOrBlank()) {
+                processedBatches?.get(batchId)?.let {
+                    return@withLock emptyList()
+                }
+            }
+            check(exams.get(examId) != null) { "Exam not found" }
             ImageProcessor.ensureStorageAvailable(context.filesDir, ImageProcessor.MIN_FREE_BYTES_SCAN)
 
             val total = uris.size
@@ -312,8 +344,11 @@ class ExamRepository(
             val remaining = uris.toMutableList()
             val stagedForExisting = mutableListOf<SavedPageFiles>()
             val stagedNewPapers = mutableListOf<Pair<Int, List<SavedPageFiles>>>()
+            // Flat tracker guarantees zero orphaned files even when a failure happens mid-group.
+            val allCreatedFiles = mutableListOf<File>()
             var lastPaper: PaperEntity? = null
             var lastStartPageNo = 0
+            var dbCommitted = false
 
             try {
                 val last = papers.getForExam(examId).maxByOrNull { it.paper.paperNumber }
@@ -328,6 +363,8 @@ class ExamRepository(
                             last.paper.paperNumber,
                             last.pages.size + index + 1
                         )
+                        allCreatedFiles += File(saved.originalPath)
+                        allCreatedFiles += File(saved.labeledPath)
                         stagedForExisting += saved
                         done++
                         onProgress(done, total)
@@ -337,18 +374,26 @@ class ExamRepository(
                 var nextNumber = nextUniquePaperNumberLocked(examId)
                 ExamFileRules.groupPages(remaining, pagesPerPaper).forEach { group ->
                     val paperNo = nextNumber++
-                    val groupSaved = group.mapIndexed { idx, uri ->
+                    val groupSaved = mutableListOf<SavedPageFiles>()
+                    group.forEachIndexed { idx, uri ->
                         val saved = copyAndLabel(uri, examId, paperNo, idx + 1)
+                        allCreatedFiles += File(saved.originalPath)
+                        allCreatedFiles += File(saved.labeledPath)
+                        groupSaved += saved
                         done++
                         onProgress(done, total)
-                        saved
                     }
                     stagedNewPapers += paperNo to groupSaved
                 }
 
                 // Commit ALL DB changes atomically once every single image passed validation.
+                var alreadyProcessed = false
                 withContext(NonCancellable) {
                     runInTx {
+                        if (!batchId.isNullOrBlank() && processedBatches?.get(batchId) != null) {
+                            alreadyProcessed = true
+                            return@runInTx
+                        }
                         val existing = lastPaper
                         if (existing != null && stagedForExisting.isNotEmpty()) {
                             stagedForExisting.forEachIndexed { idx, saved ->
@@ -383,35 +428,60 @@ class ExamRepository(
                             }
                             ids += newPaperId
                         }
-                    }
-                }
-                ids
-            } catch (failure: Throwable) {
-                Diagnostics.log(DiagnosticCategory.STORAGE, "bulk_import_rolled_back", error = failure)
-                withContext(NonCancellable) {
-                    val allFiles = buildList {
-                        stagedForExisting.forEach { add(File(it.originalPath)); add(File(it.labeledPath)) }
-                        stagedNewPapers.forEach { (_, list) ->
-                            list.forEach { add(File(it.originalPath)); add(File(it.labeledPath)) }
+                        if (!batchId.isNullOrBlank()) {
+                            processedBatches?.insert(
+                                ProcessedScanBatchEntity(
+                                    batchId = batchId,
+                                    kind = PendingScanKind.BULK.name,
+                                    examId = examId,
+                                    targetId = ids.firstOrNull() ?: 0L,
+                                    resultSummary = "Grouped ${uris.size} scanned page(s)"
+                                )
+                            )
                         }
                     }
-                    allFiles.forEach { it.delete() }
-                    pruneEmptyParentDirs(allFiles.map { it.parentFile })
+                    if (!alreadyProcessed) {
+                        dbCommitted = true
+                        afterDbCommitHookForTest?.invoke("addBulk")
+                    } else {
+                        allCreatedFiles.forEach { it.delete() }
+                        pruneEmptyParentDirs(allCreatedFiles.map { it.parentFile })
+                    }
+                }
+                if (alreadyProcessed) emptyList() else ids
+            } catch (failure: Throwable) {
+                Diagnostics.log(DiagnosticCategory.STORAGE, "bulk_import_rolled_back", error = failure)
+                if (!dbCommitted) {
+                    withContext(NonCancellable) {
+                        allCreatedFiles.forEach { it.delete() }
+                        pruneEmptyParentDirs(allCreatedFiles.map { it.parentFile })
+                    }
                 }
                 throw failure
             }
         }
     }
 
-    suspend fun replacePage(pageId: Long, uri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun replacePage(pageId: Long, uri: Uri, batchId: String? = null) = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
+            if (!batchId.isNullOrBlank() && processedBatches?.get(batchId) != null) {
+                return@withLock
+            }
             ImageProcessor.ensureStorageAvailable(context.filesDir, ImageProcessor.MIN_FREE_BYTES_SCAN)
-            val old = pages.get(pageId) ?: return@withLock
-            val paper = papers.get(old.paperId) ?: return@withLock
+            val old = pages.get(pageId)
+                ?: throw NoSuchElementException("Target page no longer exists.")
+            val paper = papers.get(old.paperId)
+                ?: throw NoSuchElementException("Target paper no longer exists.")
             val saved = copyAndLabel(uri, paper.examId, paper.paperNumber, old.pageNumber)
+            var dbCommitted = false
+            var alreadyProcessed = false
             try {
                 withContext(NonCancellable) {
                     runInTx {
+                        if (!batchId.isNullOrBlank() && processedBatches?.get(batchId) != null) {
+                            alreadyProcessed = true
+                            return@runInTx
+                        }
                         pages.update(
                             old.copy(
                                 originalPath = saved.originalPath,
@@ -430,38 +500,68 @@ class ExamRepository(
                             )
                         )
                         papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
+                        if (!batchId.isNullOrBlank()) {
+                            processedBatches?.insert(
+                                ProcessedScanBatchEntity(
+                                    batchId = batchId,
+                                    kind = PendingScanKind.REPLACE.name,
+                                    examId = paper.examId,
+                                    targetId = pageId,
+                                    resultSummary = "Page replaced"
+                                )
+                            )
+                        }
                     }
-                    // Delete previous valid files ONLY after DB commit succeeds.
-                    File(old.originalPath).delete()
-                    File(old.labeledPath).delete()
+                    if (!alreadyProcessed) {
+                        dbCommitted = true
+                        afterDbCommitHookForTest?.invoke("replacePage")
+                        // Delete previous valid files ONLY after DB commit succeeds.
+                        if (old.originalPath != saved.originalPath) File(old.originalPath).delete()
+                        if (old.labeledPath != saved.labeledPath) File(old.labeledPath).delete()
+                    } else {
+                        File(saved.originalPath).delete()
+                        File(saved.labeledPath).delete()
+                    }
                 }
             } catch (failure: Throwable) {
                 Diagnostics.log(DiagnosticCategory.STORAGE, "retake_rolled_back", error = failure)
-                withContext(NonCancellable) {
-                    File(saved.originalPath).delete()
-                    File(saved.labeledPath).delete()
+                if (!dbCommitted) {
+                    withContext(NonCancellable) {
+                        File(saved.originalPath).delete()
+                        File(saved.labeledPath).delete()
+                    }
                 }
                 throw failure
             }
         }
     }
 
-    suspend fun insertPage(paperId: Long, afterPage: Int, uri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun insertPage(paperId: Long, afterPage: Int, uri: Uri, batchId: String? = null) = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
+            if (!batchId.isNullOrBlank() && processedBatches?.get(batchId) != null) {
+                return@withLock
+            }
             ImageProcessor.ensureStorageAvailable(context.filesDir, ImageProcessor.MIN_FREE_BYTES_SCAN)
-            val paper = papers.get(paperId) ?: return@withLock
+            val paper = papers.get(paperId)
+                ?: throw NoSuchElementException("Target paper no longer exists.")
             val current = pages.getForPaper(paperId)
             val expected = exams.get(paper.examId)?.pagesPerPaper ?: error("Exam not found")
             require(current.size < expected) { "Paper already has its maximum of $expected page(s)" }
 
             val saved = copyAndLabel(uri, paper.examId, paper.paperNumber, afterPage + 1)
+            var dbCommitted = false
+            var alreadyProcessed = false
             try {
                 withContext(NonCancellable) {
                     runInTx {
+                        if (!batchId.isNullOrBlank() && processedBatches?.get(batchId) != null) {
+                            alreadyProcessed = true
+                            return@runInTx
+                        }
                         current.filter { it.pageNumber > afterPage }
                             .sortedByDescending { it.pageNumber }
                             .forEach { pages.update(it.copy(pageNumber = it.pageNumber + 1)) }
-                        pages.insert(
+                        val insertedId = pages.insert(
                             PageEntity(
                                 paperId = paper.id,
                                 pageNumber = afterPage + 1,
@@ -471,12 +571,32 @@ class ExamRepository(
                             )
                         )
                         papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
+                        if (!batchId.isNullOrBlank()) {
+                            processedBatches?.insert(
+                                ProcessedScanBatchEntity(
+                                    batchId = batchId,
+                                    kind = PendingScanKind.INSERT.name,
+                                    examId = paper.examId,
+                                    targetId = insertedId,
+                                    resultSummary = "Page inserted"
+                                )
+                            )
+                        }
+                    }
+                    if (!alreadyProcessed) {
+                        dbCommitted = true
+                        afterDbCommitHookForTest?.invoke("insertPage")
+                    } else {
+                        File(saved.originalPath).delete()
+                        File(saved.labeledPath).delete()
                     }
                 }
             } catch (failure: Throwable) {
-                withContext(NonCancellable) {
-                    File(saved.originalPath).delete()
-                    File(saved.labeledPath).delete()
+                if (!dbCommitted) {
+                    withContext(NonCancellable) {
+                        File(saved.originalPath).delete()
+                        File(saved.labeledPath).delete()
+                    }
                 }
                 throw failure
             }
@@ -486,25 +606,15 @@ class ExamRepository(
     suspend fun deletePage(page: PageEntity) = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             val paper = papers.get(page.paperId) ?: return@withLock
-            val trashDir = File(context.cacheDir, "trash/del_pg_${System.nanoTime()}").apply { mkdirs() }
-            val staged = mutableListOf<Pair<File, File>>()
-            try {
-                stageMoveToTrash(File(page.originalPath), trashDir, "pg_${page.id}_orig.jpg")?.let { staged += it }
-                stageMoveToTrash(File(page.labeledPath), trashDir, "pg_${page.id}_lab.jpg")?.let { staged += it }
-                withContext(NonCancellable) {
-                    runInTx {
-                        pages.delete(page)
-                        renumberPages(paper.id)
-                        papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
-                    }
-                    trashDir.deleteRecursively()
+            withContext(NonCancellable) {
+                runInTx {
+                    pages.delete(page)
+                    renumberPages(paper.id)
+                    papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
                 }
-            } catch (t: Throwable) {
-                withContext(NonCancellable) {
-                    restoreStagedMoves(staged)
-                    trashDir.deleteRecursively()
-                }
-                throw t
+                afterDbCommitHookForTest?.invoke("deletePage")
+                runCatching { File(page.originalPath).delete() }
+                runCatching { File(page.labeledPath).delete() }
             }
         }
     }
@@ -514,19 +624,20 @@ class ExamRepository(
             mutationMutex.withLock {
                 val paper = papers.get(page.paperId) ?: return@withLock null
                 val trashDir = File(context.cacheDir, "trash/page_${System.nanoTime()}").apply { mkdirs() }
-                val staged = mutableListOf<Pair<File, File>>()
+                val oldFilesToDelete = mutableListOf<File>()
+                var dbCommitted = false
                 try {
                     val trashedOrig = File(trashDir, "pg_${page.id}_orig.jpg")
                     val trashedLab = File(trashDir, "pg_${page.id}_lab.jpg")
                     val orig = File(page.originalPath)
                     val lab = File(page.labeledPath)
                     if (orig.isFile) {
-                        moveFile(orig, trashedOrig)
-                        staged += orig to trashedOrig
+                        copyFileVerified(orig, trashedOrig)
+                        oldFilesToDelete += orig
                     }
                     if (lab.isFile) {
-                        moveFile(lab, trashedLab)
-                        staged += lab to trashedLab
+                        copyFileVerified(lab, trashedLab)
+                        oldFilesToDelete += lab
                     }
                     withContext(NonCancellable) {
                         runInTx {
@@ -534,6 +645,9 @@ class ExamRepository(
                             renumberPages(paper.id)
                             papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
                         }
+                        dbCommitted = true
+                        afterDbCommitHookForTest?.invoke("deletePageWithUndo")
+                        oldFilesToDelete.forEach { runCatching { it.delete() } }
                     }
                     UndoSnapshot.DeletedPage(
                         label = "Deleted page ${page.pageNumber}",
@@ -542,9 +656,10 @@ class ExamRepository(
                         trashedLabeled = trashedLab
                     )
                 } catch (t: Throwable) {
-                    withContext(NonCancellable) {
-                        restoreStagedMoves(staged)
-                        trashDir.deleteRecursively()
+                    if (!dbCommitted) {
+                        withContext(NonCancellable) {
+                            trashDir.deleteRecursively()
+                        }
                     }
                     throw t
                 }
@@ -556,10 +671,26 @@ class ExamRepository(
             when (snapshot) {
                 is UndoSnapshot.DeletedPage -> {
                     val paper = papers.get(snapshot.page.paperId) ?: return@withLock false
-                    val copiedTargets = mutableListOf<File>()
+                    if (pages.get(snapshot.page.id) != null) return@withLock false
+                    // Validate trash images before restoring any DB row.
+                    if (!ImageProcessor.isReadableImage(snapshot.trashedOriginal) ||
+                        !ImageProcessor.isReadableImage(snapshot.trashedLabeled)
+                    ) {
+                        return@withLock false
+                    }
+                    val destDir = File(context.filesDir, "scans/exam_${paper.examId}/paper_${paper.paperNumber}").apply { mkdirs() }
+                    val newOrig = ImageProcessor.newImmutablePageFile(destDir, snapshot.page.pageNumber, "original")
+                    val newLab = ImageProcessor.newImmutablePageFile(destDir, snapshot.page.pageNumber, "labeled")
+                    val createdFiles = mutableListOf<File>()
+                    var dbCommitted = false
                     try {
-                        copyIfExists(snapshot.trashedOriginal, File(snapshot.page.originalPath))?.let { copiedTargets += it }
-                        copyIfExists(snapshot.trashedLabeled, File(snapshot.page.labeledPath))?.let { copiedTargets += it }
+                        copyFileVerified(snapshot.trashedOriginal, newOrig)
+                        createdFiles += newOrig
+                        copyFileVerified(snapshot.trashedLabeled, newLab)
+                        createdFiles += newLab
+                        require(ImageProcessor.isReadableImage(newOrig) && ImageProcessor.isReadableImage(newLab)) {
+                            "Restored page images failed validation"
+                        }
                         withContext(NonCancellable) {
                             runInTx {
                                 val current = pages.getForPaper(paper.id)
@@ -567,58 +698,88 @@ class ExamRepository(
                                 current.filter { it.pageNumber >= insertPos }
                                     .sortedByDescending { it.pageNumber }
                                     .forEach { pages.update(it.copy(pageNumber = it.pageNumber + 1)) }
-                                pages.insert(snapshot.page.copy(pageNumber = insertPos))
+                                pages.insert(
+                                    snapshot.page.copy(
+                                        pageNumber = insertPos,
+                                        originalPath = newOrig.absolutePath,
+                                        labeledPath = newLab.absolutePath
+                                    )
+                                )
                                 papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
                             }
+                            dbCommitted = true
+                            afterDbCommitHookForTest?.invoke("undoDeletedPage")
                             snapshot.trashedOriginal.parentFile?.deleteRecursively()
                         }
                         true
                     } catch (t: Throwable) {
-                        withContext(NonCancellable) { copiedTargets.forEach { it.delete() } }
+                        if (!dbCommitted) {
+                            withContext(NonCancellable) { createdFiles.forEach { it.delete() } }
+                        }
                         throw t
                     }
                 }
 
                 is UndoSnapshot.DeletedPapers -> {
-                    val copiedTargets = mutableListOf<File>()
-                    val swaps = mutableListOf<StagedSwap>()
+                    if (snapshot.items.isEmpty()) return@withLock false
+                    // Validate every paper and trashed page BEFORE copying or writing DB.
+                    for (item in snapshot.items) {
+                        if (exams.get(item.paper.examId) == null) return@withLock false
+                        if (papers.get(item.paper.id) != null) return@withLock false
+                        for (tp in item.pages) {
+                            if (!ImageProcessor.isReadableImage(tp.trashedOriginal) ||
+                                !ImageProcessor.isReadableImage(tp.trashedLabeled)
+                            ) {
+                                return@withLock false
+                            }
+                        }
+                    }
+
+                    val createdFiles = mutableListOf<File>()
+                    var dbCommitted = false
                     try {
-                        val preparedItems = snapshot.items.mapNotNull { item ->
-                            if (exams.get(item.paper.examId) == null) return@mapNotNull null
+                        val preparedItems = snapshot.items.map { item ->
                             val collision = papers.hasPaperNumber(item.paper.examId, item.paper.paperNumber)
                             val targetNumber = if (collision) {
                                 nextUniquePaperNumberLocked(item.paper.examId)
                             } else {
                                 item.paper.paperNumber
                             }
-                            item.pages.forEach { tp ->
-                                copyIfExists(tp.trashedOriginal, File(tp.page.originalPath))?.let { copiedTargets += it }
-                                copyIfExists(tp.trashedLabeled, File(tp.page.labeledPath))?.let { copiedTargets += it }
-                            }
-                            if (collision) {
-                                val label = ExamFileRules.paperLabel(targetNumber)
-                                item.pages.forEach { tp ->
-                                    val orig = File(tp.page.originalPath)
-                                    val lab = File(tp.page.labeledPath)
-                                    if (orig.isFile) {
-                                        val tmp = ImageProcessor.renderEditedAndLabeledToTemp(
-                                            context = context,
-                                            original = orig,
-                                            targetOutput = lab,
-                                            label = label,
-                                            edits = tp.page.editParams()
-                                        )
-                                        swaps += StagedSwap(lab, tmp, null)
-                                    }
+                            val destDir = File(context.filesDir, "scans/exam_${item.paper.examId}/paper_$targetNumber").apply { mkdirs() }
+                            val label = ExamFileRules.paperLabel(targetNumber)
+                            val preparedPages = item.pages.map { tp ->
+                                val newOrig = ImageProcessor.newImmutablePageFile(destDir, tp.page.pageNumber, "original")
+                                val newLab = ImageProcessor.newImmutablePageFile(destDir, tp.page.pageNumber, "labeled")
+                                copyFileVerified(tp.trashedOriginal, newOrig)
+                                createdFiles += newOrig
+                                if (collision) {
+                                    ImageProcessor.renderLegacyPreservingLabel(
+                                        context = context,
+                                        original = newOrig,
+                                        existingLabeled = tp.trashedLabeled,
+                                        output = newLab,
+                                        label = label,
+                                        edits = tp.page.editParams()
+                                    )
+                                } else {
+                                    copyFileVerified(tp.trashedLabeled, newLab)
                                 }
+                                createdFiles += newLab
+                                require(ImageProcessor.isReadableImage(newOrig) && ImageProcessor.isReadableImage(newLab)) {
+                                    "Restored paper images failed validation"
+                                }
+                                tp.page.copy(
+                                    originalPath = newOrig.absolutePath,
+                                    labeledPath = newLab.absolutePath
+                                )
                             }
-                            item.paper.copy(paperNumber = targetNumber, updatedAt = System.currentTimeMillis()) to item.pages
+                            item.paper.copy(paperNumber = targetNumber, updatedAt = System.currentTimeMillis()) to preparedPages
                         }
                         if (preparedItems.isEmpty()) return@withLock false
                         withContext(NonCancellable) {
                             runInTx {
                                 val usedNumbers = mutableMapOf<Long, MutableSet<Int>>()
-                                preparedItems.forEach { (paper, trashedPages) ->
+                                preparedItems.forEach { (paper, restoredPages) ->
                                     val used = usedNumbers.getOrPut(paper.examId) { mutableSetOf() }
                                     var finalNum = paper.paperNumber
                                     while (finalNum in used || papers.hasPaperNumber(paper.examId, finalNum)) {
@@ -626,18 +787,20 @@ class ExamRepository(
                                     }
                                     used += finalNum
                                     papers.insert(paper.copy(paperNumber = finalNum))
-                                    trashedPages.forEach { tp -> pages.insert(tp.page) }
+                                    restoredPages.forEach { pg -> pages.insert(pg) }
                                 }
                             }
-                            applyStagedSwaps(swaps)
-                            cleanupSwapBackups(swaps)
+                            dbCommitted = true
+                            afterDbCommitHookForTest?.invoke("undoDeletedPapers")
                             snapshot.items.firstOrNull()?.pages?.firstOrNull()?.trashedOriginal?.parentFile?.deleteRecursively()
                         }
                         true
                     } catch (t: Throwable) {
-                        withContext(NonCancellable) {
-                            rollbackSwaps(swaps)
-                            copiedTargets.forEach { it.delete() }
+                        if (!dbCommitted) {
+                            withContext(NonCancellable) {
+                                createdFiles.forEach { it.delete() }
+                                pruneEmptyParentDirs(createdFiles.map { it.parentFile })
+                            }
                         }
                         throw t
                     }
@@ -705,32 +868,50 @@ class ExamRepository(
             ImageProcessor.ensureStorageAvailable(context.filesDir, ImageProcessor.MIN_FREE_BYTES_SCAN)
 
             val orig = File(page.originalPath)
-            val lab = File(page.labeledPath)
-            val swaps = mutableListOf<StagedSwap>()
+            val oldLab = File(page.labeledPath)
+            val newLab = ImageProcessor.newImmutablePageFile(
+                oldLab.parentFile ?: File(context.filesDir, "scans/exam_${targetPaper.examId}/paper_${targetPaper.paperNumber}"),
+                page.pageNumber,
+                "labeled"
+            )
+            val createdFiles = mutableListOf<File>()
+            var dbCommitted = false
             try {
-                if (orig.isFile) {
-                    val tmp = ImageProcessor.renderEditedAndLabeledToTemp(
+                if (ImageProcessor.isReadableImage(orig) || ImageProcessor.isReadableImage(oldLab)) {
+                    ImageProcessor.renderLegacyPreservingLabel(
                         context = context,
                         original = orig,
-                        targetOutput = lab,
+                        existingLabeled = oldLab,
+                        output = newLab,
                         label = ExamFileRules.paperLabel(targetPaper.paperNumber),
                         edits = page.editParams()
                     )
-                    swaps += StagedSwap(lab, tmp, null)
+                    createdFiles += newLab
+                    require(ImageProcessor.isReadableImage(newLab)) { "Relabeled page failed validation" }
                 }
+                val newLabeledPath = if (createdFiles.isNotEmpty()) newLab.absolutePath else page.labeledPath
                 withContext(NonCancellable) {
                     runInTx {
                         val targetPages = pages.getForPaper(targetPaperId)
-                        pages.update(page.copy(paperId = targetPaperId, pageNumber = targetPages.size + 1))
+                        pages.update(
+                            page.copy(
+                                paperId = targetPaperId,
+                                pageNumber = targetPages.size + 1,
+                                labeledPath = newLabeledPath
+                            )
+                        )
                         renumberPages(sourcePaper.id)
                         papers.update(sourcePaper.copy(updatedAt = System.currentTimeMillis()))
                         papers.update(targetPaper.copy(updatedAt = System.currentTimeMillis()))
                     }
-                    applyStagedSwaps(swaps)
-                    cleanupSwapBackups(swaps)
+                    dbCommitted = true
+                    afterDbCommitHookForTest?.invoke("movePageToPaper")
+                    if (newLabeledPath != page.labeledPath) runCatching { oldLab.delete() }
                 }
             } catch (t: Throwable) {
-                withContext(NonCancellable) { rollbackSwaps(swaps) }
+                if (!dbCommitted) {
+                    withContext(NonCancellable) { createdFiles.forEach { it.delete() } }
+                }
                 throw t
             }
         }
@@ -749,20 +930,32 @@ class ExamRepository(
             val pagesToMove = others.flatMap { other ->
                 pages.getForPaper(other.id).sortedBy { it.pageNumber }
             }
-            val swaps = mutableListOf<StagedSwap>()
+            val newLabeledByPageId = mutableMapOf<Long, String>()
+            val oldFilesToDelete = mutableListOf<File>()
+            val createdFiles = mutableListOf<File>()
+            var dbCommitted = false
             try {
                 pagesToMove.forEach { pg ->
                     val orig = File(pg.originalPath)
-                    val lab = File(pg.labeledPath)
-                    if (orig.isFile) {
-                        val tmp = ImageProcessor.renderEditedAndLabeledToTemp(
+                    val oldLab = File(pg.labeledPath)
+                    if (ImageProcessor.isReadableImage(orig) || ImageProcessor.isReadableImage(oldLab)) {
+                        val newLab = ImageProcessor.newImmutablePageFile(
+                            oldLab.parentFile ?: File(context.filesDir, "scans/exam_$examId/paper_${destination.paperNumber}"),
+                            pg.pageNumber,
+                            "labeled"
+                        )
+                        ImageProcessor.renderLegacyPreservingLabel(
                             context = context,
                             original = orig,
-                            targetOutput = lab,
+                            existingLabeled = oldLab,
+                            output = newLab,
                             label = label,
                             edits = pg.editParams()
                         )
-                        swaps += StagedSwap(lab, tmp, null)
+                        createdFiles += newLab
+                        require(ImageProcessor.isReadableImage(newLab)) { "Relabeled page failed validation" }
+                        newLabeledByPageId[pg.id] = newLab.absolutePath
+                        oldFilesToDelete += oldLab
                     }
                 }
                 withContext(NonCancellable) {
@@ -770,18 +963,27 @@ class ExamRepository(
                         var nextPageNo = pages.getForPaper(destination.id).size + 1
                         others.forEach { other ->
                             pages.getForPaper(other.id).sortedBy { it.pageNumber }.forEach { pg ->
-                                pages.update(pg.copy(paperId = destination.id, pageNumber = nextPageNo++))
+                                pages.update(
+                                    pg.copy(
+                                        paperId = destination.id,
+                                        pageNumber = nextPageNo++,
+                                        labeledPath = newLabeledByPageId[pg.id] ?: pg.labeledPath
+                                    )
+                                )
                             }
                             papers.delete(other)
                         }
                         papers.update(destination.copy(updatedAt = System.currentTimeMillis()))
                     }
-                    applyStagedSwaps(swaps)
-                    cleanupSwapBackups(swaps)
+                    dbCommitted = true
+                    afterDbCommitHookForTest?.invoke("mergePapers")
+                    oldFilesToDelete.forEach { runCatching { it.delete() } }
                 }
                 destination.id
             } catch (t: Throwable) {
-                withContext(NonCancellable) { rollbackSwaps(swaps) }
+                if (!dbCommitted) {
+                    withContext(NonCancellable) { createdFiles.forEach { it.delete() } }
+                }
                 throw t
             }
         }
@@ -800,22 +1002,34 @@ class ExamRepository(
             val nextNum = nextUniquePaperNumberLocked(source.examId)
             val nextOrder = source.sortOrder + 1
             val newLabel = ExamFileRules.paperLabel(nextNum)
-            val swaps = mutableListOf<StagedSwap>()
+            val newLabeledByPageId = mutableMapOf<Long, String>()
+            val oldFilesToDelete = mutableListOf<File>()
+            val createdFiles = mutableListOf<File>()
             var newPaperId = 0L
+            var dbCommitted = false
 
             try {
                 tail.forEach { pg ->
                     val orig = File(pg.originalPath)
-                    val lab = File(pg.labeledPath)
-                    if (orig.isFile) {
-                        val tmp = ImageProcessor.renderEditedAndLabeledToTemp(
+                    val oldLab = File(pg.labeledPath)
+                    if (ImageProcessor.isReadableImage(orig) || ImageProcessor.isReadableImage(oldLab)) {
+                        val newLab = ImageProcessor.newImmutablePageFile(
+                            oldLab.parentFile ?: File(context.filesDir, "scans/exam_${source.examId}/paper_$nextNum"),
+                            pg.pageNumber,
+                            "labeled"
+                        )
+                        ImageProcessor.renderLegacyPreservingLabel(
                             context = context,
                             original = orig,
-                            targetOutput = lab,
+                            existingLabeled = oldLab,
+                            output = newLab,
                             label = newLabel,
                             edits = pg.editParams()
                         )
-                        swaps += StagedSwap(lab, tmp, null)
+                        createdFiles += newLab
+                        require(ImageProcessor.isReadableImage(newLab)) { "Relabeled page failed validation" }
+                        newLabeledByPageId[pg.id] = newLab.absolutePath
+                        oldFilesToDelete += oldLab
                     }
                 }
                 withContext(NonCancellable) {
@@ -833,17 +1047,26 @@ class ExamRepository(
                             )
                         )
                         tail.forEachIndexed { idx, pg ->
-                            pages.update(pg.copy(paperId = newPaperId, pageNumber = idx + 1))
+                            pages.update(
+                                pg.copy(
+                                    paperId = newPaperId,
+                                    pageNumber = idx + 1,
+                                    labeledPath = newLabeledByPageId[pg.id] ?: pg.labeledPath
+                                )
+                            )
                         }
                         renumberPages(source.id)
                         papers.update(source.copy(updatedAt = System.currentTimeMillis()))
                     }
-                    applyStagedSwaps(swaps)
-                    cleanupSwapBackups(swaps)
+                    dbCommitted = true
+                    afterDbCommitHookForTest?.invoke("splitPaper")
+                    oldFilesToDelete.forEach { runCatching { it.delete() } }
                 }
                 newPaperId
             } catch (t: Throwable) {
-                withContext(NonCancellable) { rollbackSwaps(swaps) }
+                if (!dbCommitted) {
+                    withContext(NonCancellable) { createdFiles.forEach { it.delete() } }
+                }
                 throw t
             }
         }
@@ -876,23 +1099,29 @@ class ExamRepository(
             val paper = papers.get(page.paperId) ?: error("Paper not found")
             val normalized = edits.normalized()
             val original = File(page.originalPath)
-            val labeled = File(page.labeledPath)
+            val oldLabeled = File(page.labeledPath)
             require(original.isFile) { "Original scan file is missing" }
 
-            val swaps = mutableListOf<StagedSwap>()
+            val newLabeled = ImageProcessor.newImmutablePageFile(
+                oldLabeled.parentFile ?: File(context.filesDir, "scans/exam_${paper.examId}/paper_${paper.paperNumber}"),
+                page.pageNumber,
+                "labeled"
+            )
+            var dbCommitted = false
             try {
-                val tmp = ImageProcessor.renderEditedAndLabeledToTemp(
+                ImageProcessor.renderEditedAndLabeled(
                     context = context,
                     original = original,
-                    targetOutput = labeled,
+                    output = newLabeled,
                     label = ExamFileRules.paperLabel(paper.paperNumber),
                     edits = normalized
                 )
-                swaps += StagedSwap(labeled, tmp, null)
+                require(ImageProcessor.isReadableImage(newLabeled)) { "Edited image failed validation" }
                 withContext(NonCancellable) {
                     runInTx {
                         pages.update(
                             page.copy(
+                                labeledPath = newLabeled.absolutePath,
                                 editRotation = normalized.rotation,
                                 editStraighten = normalized.straighten,
                                 editFilter = normalized.filter,
@@ -906,8 +1135,11 @@ class ExamRepository(
                         )
                         papers.update(paper.copy(updatedAt = System.currentTimeMillis()))
                     }
-                    applyStagedSwaps(swaps)
-                    cleanupSwapBackups(swaps)
+                    dbCommitted = true
+                    afterDbCommitHookForTest?.invoke("applyPageEdits")
+                    if (newLabeled.absolutePath != oldLabeled.absolutePath) {
+                        runCatching { oldLabeled.delete() }
+                    }
                 }
                 Diagnostics.log(
                     DiagnosticCategory.DOCUMENT_QUALITY,
@@ -921,7 +1153,9 @@ class ExamRepository(
                     )
                 )
             } catch (t: Throwable) {
-                withContext(NonCancellable) { rollbackSwaps(swaps) }
+                if (!dbCommitted) {
+                    withContext(NonCancellable) { newLabeled.delete() }
+                }
                 throw t
             }
         }
@@ -950,10 +1184,11 @@ class ExamRepository(
             "copy_and_label_page",
             mapOf("page_number" to pageNo)
         )
+        val idx = copyCallCounter++
+        beforeCopyAndLabelHookForTest?.invoke(idx)
         val dir = File(context.filesDir, "scans/exam_$examId/paper_$paperNo").apply { mkdirs() }
-        val token = "${System.currentTimeMillis()}_${System.nanoTime() % 100_000}"
-        val original = File(dir, "page_${pageNo}_${token}_original.jpg")
-        val labeled = File(dir, "page_${pageNo}_${token}_labeled.jpg")
+        val original = ImageProcessor.newImmutablePageFile(dir, pageNo, "original")
+        val labeled = ImageProcessor.newImmutablePageFile(dir, pageNo, "labeled")
         try {
             val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open scan")
             input.use { source ->
@@ -1010,63 +1245,65 @@ class ExamRepository(
         options: ExportOptions,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): ExportResult = withContext(Dispatchers.IO) {
-        ImageProcessor.ensureStorageAvailable(context.cacheDir, ImageProcessor.MIN_FREE_BYTES_EXPORT)
-        val exam = exams.get(examId) ?: error("Exam not found")
-        val rawPapers = papers.getForExam(examId)
-            .filter { options.selectedPaperIds == null || it.paper.id in options.selectedPaperIds }
-            .sortedWith(compareBy<PaperWithPages> { it.paper.sortOrder }.thenBy { it.paper.paperNumber })
+        mutationMutex.withLock {
+            ImageProcessor.ensureStorageAvailable(context.cacheDir, ImageProcessor.MIN_FREE_BYTES_EXPORT)
+            val exam = exams.get(examId) ?: error("Exam not found")
+            val rawPapers = papers.getForExam(examId)
+                .filter { options.selectedPaperIds == null || it.paper.id in options.selectedPaperIds }
+                .sortedWith(compareBy<PaperWithPages> { it.paper.sortOrder }.thenBy { it.paper.paperNumber })
 
-        val totalPages = rawPapers.sumOf { it.pages.size }
-        check(totalPages > 0) { "Exam has no scanned pages" }
+            val totalPages = rawPapers.sumOf { it.pages.size }
+            check(totalPages > 0) { "Exam has no scanned pages" }
 
-        // Fail fast: verify every expected page exists and is readable BEFORE creating output.
-        rawPapers.forEach { pw ->
-            pw.pages.sortedBy { it.pageNumber }.forEach { pg ->
-                val path = if (options.includeLabeled) pg.labeledPath else pg.originalPath
-                val file = File(path)
-                check(ImageProcessor.isReadableImage(file)) {
-                    "${pw.paper.effectiveTitle()}, Page ${pg.pageNumber} is missing or corrupted."
+            // Fail fast: verify every expected page exists and is readable BEFORE creating output.
+            rawPapers.forEach { pw ->
+                pw.pages.sortedBy { it.pageNumber }.forEach { pg ->
+                    val path = if (options.includeLabeled) pg.labeledPath else pg.originalPath
+                    val file = File(path)
+                    check(ImageProcessor.isReadableImage(file)) {
+                        "${pw.paper.effectiveTitle()}, Page ${pg.pageNumber} is missing or corrupted."
+                    }
                 }
             }
-        }
 
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val ext = if (options.format == ExportFormat.PDF) "pdf" else "zip"
-        val baseRaw = options.customFileName.ifBlank {
-            if (options.format == ExportFormat.PDF) "${exam.name}_${exam.examDate}"
-            else "${exam.name}_${exam.examDate}_images"
-        }
-        val safeBase = ExamFileRules.safeFileName(baseRaw).removeSuffix(".$ext")
-        val targetFile = ExamFileRules.uniqueFile(dir, "$safeBase.$ext")
-        val tempFile = File(dir, "${targetFile.name}.tmp.$ext")
+            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val ext = if (options.format == ExportFormat.PDF) "pdf" else "zip"
+            val baseRaw = options.customFileName.ifBlank {
+                if (options.format == ExportFormat.PDF) "${exam.name}_${exam.examDate}"
+                else "${exam.name}_${exam.examDate}_images"
+            }
+            val safeBase = ExamFileRules.safeFileName(baseRaw).removeSuffix(".$ext")
+            val targetFile = ExamFileRules.uniqueFile(dir, "$safeBase.$ext")
+            val tempFile = File(dir, "${targetFile.name}.tmp.$ext")
 
-        try {
-            val exportedCount = if (options.format == ExportFormat.PDF) {
-                writeValidatedPdf(rawPapers, options, tempFile, totalPages, onProgress)
-            } else {
-                writeValidatedZip(rawPapers, options, tempFile, totalPages, onProgress)
+            try {
+                val exportedCount = if (options.format == ExportFormat.PDF) {
+                    writeValidatedPdf(rawPapers, options, tempFile, totalPages, onProgress)
+                } else {
+                    writeValidatedZip(rawPapers, options, tempFile, totalPages, onProgress)
+                }
+                check(exportedCount == totalPages) {
+                    "Export incomplete ($exportedCount of $totalPages pages exported)."
+                }
+                ImageProcessor.replaceFileSafely(tempFile, targetFile)
+                val mime = if (options.format == ExportFormat.PDF) "application/pdf" else "application/zip"
+                Diagnostics.log(
+                    DiagnosticCategory.STORAGE,
+                    if (options.format == ExportFormat.PDF) "pdf_export_complete" else "zip_export_complete",
+                    mapOf("page_count" to exportedCount, "bytes" to targetFile.length(), "labeled" to options.includeLabeled)
+                )
+                ExportResult(
+                    uri = uri(targetFile),
+                    format = options.format,
+                    fileName = targetFile.name,
+                    mimeType = mime,
+                    pageCount = exportedCount,
+                    sizeBytes = targetFile.length()
+                )
+            } catch (t: Throwable) {
+                tempFile.delete()
+                throw t
             }
-            check(exportedCount == totalPages) {
-                "Export incomplete ($exportedCount of $totalPages pages exported)."
-            }
-            ImageProcessor.replaceFileSafely(tempFile, targetFile)
-            val mime = if (options.format == ExportFormat.PDF) "application/pdf" else "application/zip"
-            Diagnostics.log(
-                DiagnosticCategory.STORAGE,
-                if (options.format == ExportFormat.PDF) "pdf_export_complete" else "zip_export_complete",
-                mapOf("page_count" to exportedCount, "bytes" to targetFile.length(), "labeled" to options.includeLabeled)
-            )
-            ExportResult(
-                uri = uri(targetFile),
-                format = options.format,
-                fileName = targetFile.name,
-                mimeType = mime,
-                pageCount = exportedCount,
-                sizeBytes = targetFile.length()
-            )
-        } catch (t: Throwable) {
-            tempFile.delete()
-            throw t
         }
     }
 
@@ -1178,72 +1415,13 @@ class ExamRepository(
         return count
     }
 
-    private fun applyStagedSwaps(swaps: MutableList<StagedSwap>) {
-        val applied = mutableListOf<StagedSwap>()
-        try {
-            swaps.forEach { swap ->
-                val backup = if (swap.destination.exists()) {
-                    val b = File(swap.destination.parentFile, "${swap.destination.name}.swap.bak")
-                    b.delete()
-                    moveFile(swap.destination, b)
-                    b
-                } else null
-                moveFile(swap.stagedNew, swap.destination)
-                applied += swap.copy(backupOld = backup)
-            }
-        } catch (t: Throwable) {
-            rollbackSwaps(applied)
-            swaps.drop(applied.size).forEach { it.stagedNew.delete() }
-            throw t
-        }
-        applied.forEachIndexed { idx, s -> swaps[idx] = s }
-    }
-
-    private fun cleanupSwapBackups(swaps: List<StagedSwap>) {
-        swaps.forEach {
-            it.backupOld?.delete()
-            it.stagedNew.delete()
-        }
-    }
-
-    private fun rollbackSwaps(swaps: List<StagedSwap>) {
-        swaps.asReversed().forEach { swap ->
-            swap.stagedNew.delete()
-            val backup = swap.backupOld
-            if (backup != null && backup.exists()) {
-                runCatching { moveFile(backup, swap.destination) }
-            }
-        }
-    }
-
-    private fun stageMoveToTrash(source: File, trashDir: File, fileName: String): Pair<File, File>? {
-        if (!source.isFile) return null
-        val target = File(trashDir, fileName)
-        moveFile(source, target)
-        return source to target
-    }
-
-    private fun restoreStagedMoves(staged: List<Pair<File, File>>) {
-        staged.asReversed().forEach { (original, trashed) ->
-            if (trashed.isFile) {
-                runCatching { moveFile(trashed, original) }
-            }
-        }
-    }
-
-    private fun moveFile(source: File, destination: File) {
-        destination.parentFile?.mkdirs()
-        if (!source.renameTo(destination)) {
-            source.copyTo(destination, overwrite = true)
-            source.delete()
-        }
-    }
-
-    private fun copyIfExists(source: File, destination: File): File? {
-        if (!source.isFile) return null
+    private fun copyFileVerified(source: File, destination: File) {
         destination.parentFile?.mkdirs()
         source.copyTo(destination, overwrite = true)
-        return destination
+        if (!destination.isFile || destination.length() != source.length() || destination.length() == 0L) {
+            destination.delete()
+            error("Failed to copy image file cleanly")
+        }
     }
 
     private fun pruneEmptyParentDirs(dirs: List<File?>) {

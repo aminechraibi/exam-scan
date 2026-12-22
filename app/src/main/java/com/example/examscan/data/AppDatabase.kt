@@ -8,14 +8,15 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [ExamEntity::class, PaperEntity::class, PageEntity::class],
-    version = 3,
+    entities = [ExamEntity::class, PaperEntity::class, PageEntity::class, ProcessedScanBatchEntity::class],
+    version = 4,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun examDao(): ExamDao
     abstract fun paperDao(): PaperDao
     abstract fun pageDao(): PageDao
+    abstract fun processedScanBatchDao(): ProcessedScanBatchDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -60,10 +61,28 @@ abstract class AppDatabase : RoomDatabase() {
                     }
                 }
                 updates.forEach { (paperId, newNumber) ->
-                    db.execSQL("UPDATE `papers` SET `paperNumber` = ? WHERE `id` = ?", arrayOf(newNumber, paperId))
+                    db.execSQL("UPDATE `papers` SET `paperNumber` = ? WHERE `id` = ?", arrayOf<Any>(newNumber, paperId))
                 }
                 db.execSQL(
                     "CREATE UNIQUE INDEX IF NOT EXISTS `index_papers_examId_paperNumber` ON `papers` (`examId`, `paperNumber`)"
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `processed_scan_batches` (
+                        `batchId` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `examId` INTEGER NOT NULL,
+                        `targetId` INTEGER NOT NULL,
+                        `completedAt` INTEGER NOT NULL,
+                        `resultSummary` TEXT NOT NULL,
+                        PRIMARY KEY(`batchId`)
+                    )
+                    """.trimIndent()
                 )
             }
         }
@@ -73,7 +92,7 @@ abstract class AppDatabase : RoomDatabase() {
             AppDatabase::class.java,
             "exam_scan.db"
         )
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .build()
     }
 }

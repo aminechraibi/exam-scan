@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -33,6 +34,15 @@ internal object ImageProcessor {
     const val MIN_FREE_BYTES_EXPORT = 8L * 1024L * 1024L // 8 MB buffer
     const val MAX_WORKING_DIMENSION = 2400
     const val MAX_DECODE_PIXELS = 6_000_000L
+    const val DEFAULT_ORPHAN_GRACE_MS = 5L * 60_000L
+    private val fileSeq = AtomicLong(0L)
+
+    fun newImmutablePageFile(directory: File, pageNumber: Int, suffix: String): File {
+        directory.mkdirs()
+        val seq = fileSeq.incrementAndGet()
+        val token = "${System.currentTimeMillis()}_${System.nanoTime() % 1_000_000}_$seq"
+        return File(directory, "page_${pageNumber}_${token}_${suffix}.jpg")
+    }
 
     fun ensureStorageAvailable(directory: File, requiredBytes: Long) {
         val target = if (directory.exists()) directory else (directory.parentFile ?: directory)
@@ -346,7 +356,133 @@ internal object ImageProcessor {
         }
     }
 
-    private fun drawPaperLabel(context: Context, canvas: Canvas, label: String) {
+    /**
+     * Renders a new immutable labeled image for [label] while preserving legacy v1 baked-in edits.
+     * - When explicit v2+ [edits] are non-identity, always re-renders deterministically from [original].
+     * - When [original] is missing or corrupted, preserves [existingLabeled] by restamping [label] onto it.
+     * - When [edits] are identity and [existingLabeled] differs materially from [original] outside the
+     *   top-left badge region (legacy v1 edited scan), preserves [existingLabeled] and restamps [label].
+     * Returns true if legacy baked edits were preserved, false if rendered fresh from [original].
+     */
+    fun renderLegacyPreservingLabel(
+        context: Context,
+        original: File,
+        existingLabeled: File,
+        output: File,
+        label: String,
+        edits: PageEditParams = PageEditParams(),
+        jpegQuality: Int = 92,
+        maxDimension: Int = MAX_WORKING_DIMENSION
+    ): Boolean {
+        val hasOrig = isReadableImage(original)
+        val hasLab = isReadableImage(existingLabeled)
+        val normalized = edits.normalized()
+
+        if (!hasOrig) {
+            if (!hasLab) {
+                error("Both original and labeled image files are missing or corrupted")
+            }
+            stampLabelOntoExistingImage(context, existingLabeled, output, label, jpegQuality, maxDimension)
+            return true
+        }
+
+        if (!normalized.isIdentity()) {
+            renderEditedAndLabeledInternal(context, original, output, label, normalized, jpegQuality, maxDimension)
+            return false
+        }
+
+        if (hasLab && isLikelyLegacyEdited(original, existingLabeled, context)) {
+            stampLabelOntoExistingImage(context, existingLabeled, output, label, jpegQuality, maxDimension)
+            return true
+        }
+
+        renderEditedAndLabeledInternal(context, original, output, label, normalized, jpegQuality, maxDimension)
+        return false
+    }
+
+    internal fun isLikelyLegacyEdited(original: File, existingLabeled: File, context: Context): Boolean {
+        val origDims = readImageDimensions(original) ?: return false
+        val labDims = readImageDimensions(existingLabeled) ?: return false
+        // If dimensions/aspect ratio changed beyond minor sampling rounding, edits (rotate/crop) were baked in.
+        val origRatio = origDims.first.toFloat() / origDims.second.toFloat().coerceAtLeast(1f)
+        val labRatio = labDims.first.toFloat() / labDims.second.toFloat().coerceAtLeast(1f)
+        if (abs(origRatio - labRatio) > 0.04f) return true
+        // Cropped down significantly without changing aspect ratio.
+        val expectedMaxOrig = max(origDims.first, origDims.second).coerceAtMost(MAX_WORKING_DIMENSION)
+        val labMax = max(labDims.first, labDims.second)
+        if (expectedMaxOrig > 0 && labMax < expectedMaxOrig * 0.90f) return true
+
+        // Sample low-res bitmaps and compare pixels outside the upper-left label area.
+        val compareSize = 128
+        var origBm: Bitmap? = null
+        var labBm: Bitmap? = null
+        try {
+            origBm = decodeSampledBitmap(original, 256)
+            labBm = decodeSampledBitmap(existingLabeled, 256)
+            val scaledOrig = Bitmap.createScaledBitmap(origBm, compareSize, compareSize, true)
+            val scaledLab = Bitmap.createScaledBitmap(labBm, compareSize, compareSize, true)
+            try {
+                // Skip top-left corner where the badge is drawn.
+                val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+                val skipX = ((160f * density) / max(labDims.first, 1) * compareSize).roundToInt().coerceIn(28, compareSize / 2)
+                val skipY = ((64f * density) / max(labDims.second, 1) * compareSize).roundToInt().coerceIn(18, compareSize / 3)
+                var diffSum = 0L
+                var count = 0L
+                for (y in 0 until compareSize step 2) {
+                    for (x in 0 until compareSize step 2) {
+                        if (x < skipX && y < skipY) continue
+                        val p1 = scaledOrig.getPixel(x, y)
+                        val p2 = scaledLab.getPixel(x, y)
+                        diffSum += abs(Color.red(p1) - Color.red(p2)) +
+                            abs(Color.green(p1) - Color.green(p2)) +
+                            abs(Color.blue(p1) - Color.blue(p2))
+                        count += 3L
+                    }
+                }
+                if (count == 0L) return false
+                val meanAbsDiff = diffSum.toFloat() / count.toFloat()
+                // Normal JPEG re-encoding without edits typically differs by < 4 levels per channel.
+                return meanAbsDiff > 10f
+            } finally {
+                if (scaledOrig !== origBm && !scaledOrig.isRecycled) scaledOrig.recycle()
+                if (scaledLab !== labBm && !scaledLab.isRecycled) scaledLab.recycle()
+            }
+        } catch (_: Throwable) {
+            return false
+        } finally {
+            origBm?.let { if (!it.isRecycled) it.recycle() }
+            labBm?.let { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    private fun stampLabelOntoExistingImage(
+        context: Context,
+        sourceImage: File,
+        output: File,
+        label: String,
+        jpegQuality: Int,
+        maxDimension: Int
+    ) {
+        val source = decodeSampledBitmap(sourceImage, maxDimension)
+        val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(result)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(source, 0f, 0f, paint)
+            drawPaperLabel(context, canvas, label, opaqueBackdrop = true)
+            writeJpegFile(output, result, jpegQuality)
+        } finally {
+            if (!result.isRecycled) result.recycle()
+            if (!source.isRecycled) source.recycle()
+        }
+    }
+
+    private fun drawPaperLabel(
+        context: Context,
+        canvas: Canvas,
+        label: String,
+        opaqueBackdrop: Boolean = false
+    ) {
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -355,9 +491,10 @@ internal object ImageProcessor {
         }
         val pad = 9f * density
         val height = 30f * density
-        val width = textPaint.measureText(label) + 2f * pad
+        val minCoverWidth = if (opaqueBackdrop) textPaint.measureText("Paper 999") + 2f * pad else 0f
+        val width = maxOf(textPaint.measureText(label) + 2f * pad, minCoverWidth)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(190, 0, 0, 0)
+            color = Color.argb(if (opaqueBackdrop) 245 else 190, 0, 0, 0)
         }
         val margin = 12f * density
         canvas.drawRoundRect(
@@ -367,25 +504,76 @@ internal object ImageProcessor {
         canvas.drawText(label, margin + pad, margin + 21f * density, textPaint)
     }
 
-    fun cleanupStaleTempFiles(filesDir: File, cacheDir: File) {
+    /**
+     * Cleans up stale temp files and (only when [referencedPaths] was queried from Room) unreferenced
+     * orphan files older than [orphanGraceMs]. NEVER deletes any path present in [referencedPaths].
+     */
+    fun cleanupStaleTempFiles(
+        filesDir: File,
+        cacheDir: File,
+        referencedPaths: Set<String>? = null,
+        staleTempMs: Long = 60_000L,
+        orphanGraceMs: Long = DEFAULT_ORPHAN_GRACE_MS
+    ) {
         val now = System.currentTimeMillis()
-        val staleMs = 60_000L
-        listOf(File(filesDir, "scans"), File(cacheDir, "exports")).forEach { root ->
-            if (!root.exists()) return@forEach
-            root.walkTopDown().forEach { f ->
-                val isTemp = f.isFile && (
-                    f.name.endsWith(".tmp.jpg") ||
-                        f.name.endsWith(".tmp.pdf") ||
-                        f.name.endsWith(".tmp.zip") ||
-                        f.name.endsWith(".bak")
-                    )
-                if (isTemp && (now - f.lastModified() > staleMs)) {
+        val protectedPaths = referencedPaths?.flatMap { raw ->
+            val f = File(raw)
+            listOfNotNull(raw, f.absolutePath, runCatching { f.canonicalPath }.getOrNull())
+        }?.toSet()
+
+        fun isProtected(file: File): Boolean {
+            if (protectedPaths == null) return true
+            if (file.absolutePath in protectedPaths) return true
+            val canon = runCatching { file.canonicalPath }.getOrNull()
+            return canon != null && canon in protectedPaths
+        }
+
+        val scansRoot = File(filesDir, "scans")
+        if (scansRoot.exists() && protectedPaths != null) {
+            scansRoot.walkBottomUp().forEach { f ->
+                if (f.isFile) {
+                    if (isProtected(f)) return@forEach
+                    val isTemp = f.name.endsWith(".tmp.jpg") || f.name.endsWith(".bak")
+                    val age = now - f.lastModified()
+                    if ((isTemp && age >= staleTempMs) || (!isTemp && age >= orphanGraceMs)) {
+                        f.delete()
+                    }
+                } else if (f.isDirectory && f != scansRoot && f.listFiles().isNullOrEmpty()) {
                     f.delete()
                 }
             }
         }
+
+        val exportsRoot = File(cacheDir, "exports")
+        if (exportsRoot.exists()) {
+            exportsRoot.walkTopDown().forEach { f ->
+                val isTemp = f.isFile && (
+                    f.name.endsWith(".tmp.pdf") ||
+                        f.name.endsWith(".tmp.zip") ||
+                        f.name.endsWith(".tmp.jpg") ||
+                        f.name.endsWith(".bak")
+                    )
+                if (isTemp && (now - f.lastModified() >= staleTempMs)) {
+                    f.delete()
+                }
+            }
+        }
+
         // Clear stale trash and backup staging from previous sessions (keep pending_scans intact).
-        File(cacheDir, "trash").deleteRecursively()
-        File(cacheDir, "backup_staging").deleteRecursively()
+        // Never remove a directory containing a DB-referenced file.
+        listOf(File(cacheDir, "trash"), File(cacheDir, "backup_staging")).forEach { dir ->
+            if (!dir.exists()) return@forEach
+            if (protectedPaths == null) return@forEach
+            dir.walkBottomUp().forEach { f ->
+                if (f.isFile && !isProtected(f) && (now - f.lastModified() >= staleTempMs)) {
+                    f.delete()
+                } else if (f.isDirectory && f != dir && f.listFiles().isNullOrEmpty()) {
+                    f.delete()
+                }
+            }
+            if (dir.isDirectory && dir.listFiles().isNullOrEmpty()) {
+                dir.delete()
+            }
+        }
     }
 }

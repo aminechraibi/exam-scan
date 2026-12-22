@@ -95,9 +95,10 @@ class ExamRepositoryIntegrationTest {
         val originalBytes = File(page.originalPath).readBytes()
         val beforeBytes = File(page.labeledPath).readBytes()
         repository.applyPageEdits(page.id, 90, "GRAYSCALE", 10)
-        assertArrayEquals(originalBytes, File(page.originalPath).readBytes())
-        assertFalse(beforeBytes.contentEquals(File(page.labeledPath).readBytes()))
-        val edited = BitmapFactory.decodeFile(page.labeledPath)
+        val updated = db.pageDao().get(page.id)!!
+        assertArrayEquals(originalBytes, File(updated.originalPath).readBytes())
+        assertFalse(beforeBytes.contentEquals(File(updated.labeledPath).readBytes()))
+        val edited = BitmapFactory.decodeFile(updated.labeledPath)
         assertEquals(384, edited.width)
         assertEquals(256, edited.height)
         val pixel = edited.getPixel(edited.width / 2, edited.height / 2)

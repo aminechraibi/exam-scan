@@ -4,6 +4,24 @@ All notable changes to ExamScan are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-22
+
+### Added
+- Persistent `processed_scan_batches` table (Room schema v4 with incremental `MIGRATION_3_4`, retaining `3.json` and exporting `4.json`) so scan recovery retries are strictly idempotent inside the same database transaction.
+- Explicit backup restore conflict handling (`BackupConflictPolicy`: `FAIL`, `RENAME_DUPLICATES`, `SKIP_EXISTING`) with a conflict dialog in Settings instead of silently skipping existing exams.
+- Shared `mutationMutex` across `ExamRepository`, `BackupManager`, and startup cleanup so backups, restores, exports, and mutations cannot race concurrently.
+- Legacy v1 edited-image preservation during relabeling (`movePageToPaper`, `mergePapers`, `splitPaper`, and collision-safe `undo`), including safe fallback when `originalPath` is missing.
+- Fault-injection and regression test suite (`DataIntegrityFaultInjectionTest`) covering post-commit edit failure safety, protected startup cleanup, idempotent batch retries, missing-target failures, mid-group bulk rollback without orphans, post-commit ZIP restore safety, conflict handling, shared mutex locking, Undo validation, legacy edit preservation, and `MIGRATION_3_4`.
+
+### Fixed
+- Replaced post-commit in-place file swaps with immutable versioned image filenames and atomic Room reference updates across edits, moves, merges, splits, retakes, and Undo, so process termination never leaves DB rows pointing to missing or swapped images.
+- Updated `deleteExam`, `deletePaper`, `deletePage`, `deletePapersWithUndo`, and `deletePageWithUndo` to commit Room deletions (after copying to trash for Undo) before removing original files from disk.
+- Hardened `ImageProcessor.cleanupStaleTempFiles` to query DB-referenced paths inside the lock and never delete any referenced image (or touch `scans/` when referenced paths are unavailable).
+- Fixed partial bulk import orphan leak inside `addBulk` by recording every created file immediately upon creation in a flat rollback list.
+- Fixed `replacePage` and `insertPage` to throw `NoSuchElementException` instead of silently succeeding when the target page or paper no longer exists.
+- Fixed ZIP and JSON restore so failures after Room commits (such as DataStore settings updates) can never delete restored image files, and checked actual uncompressed ZIP size against free storage before copying.
+- Validated Undo snapshots before restoring database rows (rejecting missing/corrupted trash and duplicate Undo calls).
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

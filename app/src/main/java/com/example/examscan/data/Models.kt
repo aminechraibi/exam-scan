@@ -158,3 +158,13 @@ data class ExportResult(
     val pageCount: Int,
     val sizeBytes: Long
 )
+
+@Entity(tableName = "processed_scan_batches")
+data class ProcessedScanBatchEntity(
+    @PrimaryKey val batchId: String,
+    val kind: String,
+    val examId: Long,
+    val targetId: Long = 0L,
+    val completedAt: Long = System.currentTimeMillis(),
+    val resultSummary: String = ""
+)

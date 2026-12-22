@@ -13,9 +13,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class ExamScanApplication : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val mutationMutex = Mutex()
 
     val database by lazy { AppDatabase.create(this) }
     val repository by lazy {
@@ -24,18 +27,25 @@ class ExamScanApplication : Application() {
             exams = database.examDao(),
             papers = database.paperDao(),
             pages = database.pageDao(),
-            database = database
+            database = database,
+            processedBatches = database.processedScanBatchDao(),
+            mutationMutex = mutationMutex
         )
     }
     val settingsRepository by lazy { SettingsRepository(this) }
-    val backupManager by lazy { BackupManager(this, database, settingsRepository) }
+    val backupManager by lazy { BackupManager(this, database, settingsRepository, mutationMutex) }
     val pendingScanStore by lazy { PendingScanStore(this) }
 
     override fun onCreate() {
         super.onCreate()
         Diagnostics.initialize(this)
         appScope.launch {
-            runCatching { ImageProcessor.cleanupStaleTempFiles(filesDir, cacheDir) }
+            runCatching {
+                mutationMutex.withLock {
+                    val referenced = database.pageDao().getAllFilePaths().toSet()
+                    ImageProcessor.cleanupStaleTempFiles(filesDir, cacheDir, referenced)
+                }
+            }
         }
     }
 

@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.examscan.ExamScanApplication
 import com.example.examscan.data.AppSettings
+import com.example.examscan.data.BackupConflictPolicy
 import com.example.examscan.data.ExamEntity
 import com.example.examscan.data.ExportOptions
 import com.example.examscan.data.ExportResult
@@ -129,23 +130,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val message = when (req.kind) {
                 PendingScanKind.SINGLE -> {
-                    repo.addSinglePaper(req.examId, uris) { cur, total ->
-                        _busy.value = BusyProgress("Saving scan ($cur/$total)…", cur, total)
-                    }
+                    repo.addSinglePaper(
+                        examId = req.examId,
+                        uris = uris,
+                        onProgress = { cur, total ->
+                            _busy.value = BusyProgress("Saving scan ($cur/$total)…", cur, total)
+                        },
+                        batchId = batch.id
+                    )
                     "Saved ${uris.size} page(s)"
                 }
                 PendingScanKind.BULK -> {
-                    repo.addBulk(req.examId, req.pagesPerPaper, uris) { cur, total ->
-                        _busy.value = BusyProgress("Saving bulk pages ($cur/$total)…", cur, total)
-                    }
+                    repo.addBulk(
+                        examId = req.examId,
+                        pagesPerPaper = req.pagesPerPaper,
+                        uris = uris,
+                        onProgress = { cur, total ->
+                            _busy.value = BusyProgress("Saving bulk pages ($cur/$total)…", cur, total)
+                        },
+                        batchId = batch.id
+                    )
                     "Grouped ${uris.size} scanned page(s)"
                 }
                 PendingScanKind.REPLACE -> {
-                    repo.replacePage(req.pageId, uris.first())
+                    repo.replacePage(req.pageId, uris.first(), batchId = batch.id)
                     "Page replaced"
                 }
                 PendingScanKind.INSERT -> {
-                    repo.insertPage(req.paperId, req.afterPage, uris.first())
+                    repo.insertPage(req.paperId, req.afterPage, uris.first(), batchId = batch.id)
                     "Page inserted"
                 }
             }
@@ -472,8 +484,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun exportBackup(uri: Uri) = backupManager.exportToUri(uri)
     suspend fun exportFullZipBackup(uri: Uri, onProgress: (Int, Int) -> Unit = { _, _ -> }) =
         backupManager.exportFullZipToUri(uri, onProgress)
-    suspend fun restoreBackup(uri: Uri, onProgress: (Int, Int) -> Unit = { _, _ -> }): RestoreSummary =
-        backupManager.importAutoFromUri(uri, onProgress)
+    suspend fun restoreBackup(
+        uri: Uri,
+        conflictPolicy: BackupConflictPolicy = BackupConflictPolicy.FAIL,
+        onProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): RestoreSummary = backupManager.importAutoFromUri(uri, onProgress, conflictPolicy)
     suspend fun clearAllData() {
         repo.clearAllData()
         refreshRecoverableBatches()

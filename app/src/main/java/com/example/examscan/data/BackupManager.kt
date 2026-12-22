@@ -6,6 +6,8 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
@@ -57,18 +59,36 @@ data class BackupPayload(
     val includesImages: Boolean = false
 )
 
+enum class BackupConflictPolicy {
+    FAIL,
+    RENAME_DUPLICATES,
+    SKIP_EXISTING
+}
+
+class BackupConflictException(
+    val conflictingExams: List<String>
+) : IllegalStateException(
+    "Exam(s) already exist: ${conflictingExams.joinToString(", ")}"
+)
+
 data class RestoreSummary(
     val examsRestored: Int,
     val papersRestored: Int,
     val pagesMetadataRestored: Int,
-    val imagesRestored: Int = 0
+    val imagesRestored: Int = 0,
+    val examsRenamed: Int = 0,
+    val examsSkipped: Int = 0,
+    val conflicts: List<String> = emptyList(),
+    val settingsWarning: String? = null
 )
 
 class BackupManager(
     private val context: Context,
     private val database: AppDatabase,
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val mutationMutex: Mutex = Mutex()
 ) {
+    internal var postCommitSettingsHookForTest: (() -> Unit)? = null
     companion object {
         const val SCHEMA_VERSION = 1
         const val FULL_ZIP_SCHEMA_VERSION = 2
@@ -361,34 +381,36 @@ class BackupManager(
     }
 
     suspend fun exportToUri(targetUri: Uri): Unit = withContext(Dispatchers.IO) {
-        val currentSettings = settingsRepository.settings.first()
-        val allExams = database.examDao().getAll().map { exam ->
-            val papersWithPages = database.paperDao().getForExam(exam.id).map { pw ->
-                BackupPaper(
-                    paperNumber = pw.paper.paperNumber,
-                    createdAt = pw.paper.createdAt,
-                    updatedAt = pw.paper.updatedAt,
-                    displayName = pw.paper.displayName,
-                    sortOrder = pw.paper.sortOrder,
-                    pages = pw.pages.sortedBy { it.pageNumber }.map { page ->
-                        BackupPage(pageNumber = page.pageNumber, createdAt = page.createdAt)
-                    }
+        mutationMutex.withLock {
+            val currentSettings = settingsRepository.settings.first()
+            val allExams = database.examDao().getAll().map { exam ->
+                val papersWithPages = database.paperDao().getForExam(exam.id).map { pw ->
+                    BackupPaper(
+                        paperNumber = pw.paper.paperNumber,
+                        createdAt = pw.paper.createdAt,
+                        updatedAt = pw.paper.updatedAt,
+                        displayName = pw.paper.displayName,
+                        sortOrder = pw.paper.sortOrder,
+                        pages = pw.pages.sortedBy { it.pageNumber }.map { page ->
+                            BackupPage(pageNumber = page.pageNumber, createdAt = page.createdAt)
+                        }
+                    )
+                }
+                BackupExam(
+                    name = exam.name,
+                    examDate = exam.examDate,
+                    pagesPerPaper = exam.pagesPerPaper,
+                    createdAt = exam.createdAt,
+                    papers = papersWithPages
                 )
             }
-            BackupExam(
-                name = exam.name,
-                examDate = exam.examDate,
-                pagesPerPaper = exam.pagesPerPaper,
-                createdAt = exam.createdAt,
-                papers = papersWithPages
-            )
-        }
-        val json = serialize(currentSettings, allExams, includeImages = false)
-        val output = context.contentResolver.openOutputStream(targetUri)
-            ?: error("Unable to open destination file for writing.")
-        output.use { stream ->
-            stream.write(json.toByteArray(Charsets.UTF_8))
-            stream.flush()
+            val json = serialize(currentSettings, allExams, includeImages = false)
+            val output = context.contentResolver.openOutputStream(targetUri)
+                ?: error("Unable to open destination file for writing.")
+            output.use { stream ->
+                stream.write(json.toByteArray(Charsets.UTF_8))
+                stream.flush()
+            }
         }
     }
 
@@ -396,252 +418,140 @@ class BackupManager(
         targetUri: Uri,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): Unit = withContext(Dispatchers.IO) {
-        val currentSettings = settingsRepository.settings.first()
-        val exams = database.examDao().getAll()
-        val entriesToWrite = mutableListOf<Pair<String, File>>()
-        val backupExams = mutableListOf<BackupExam>()
+        mutationMutex.withLock {
+            val currentSettings = settingsRepository.settings.first()
+            val exams = database.examDao().getAll()
+            val entriesToWrite = mutableListOf<Pair<String, File>>()
+            val backupExams = mutableListOf<BackupExam>()
 
-        exams.forEachIndexed { eIdx, exam ->
-            val backupPapers = mutableListOf<BackupPaper>()
-            database.paperDao().getForExam(exam.id)
-                .sortedWith(compareBy<PaperWithPages> { it.paper.sortOrder }.thenBy { it.paper.paperNumber })
-                .forEach { pw ->
-                    val backupPages = mutableListOf<BackupPage>()
-                    pw.pages.sortedBy { it.pageNumber }.forEach { pg ->
-                        val orig = File(pg.originalPath)
-                        val lab = File(pg.labeledPath)
-                        check(ImageProcessor.isReadableImage(orig)) {
-                            "Cannot back up: ${exam.name} / ${pw.paper.effectiveTitle()} Page ${pg.pageNumber} original is missing or corrupted."
-                        }
-                        check(ImageProcessor.isReadableImage(lab)) {
-                            "Cannot back up: ${exam.name} / ${pw.paper.effectiveTitle()} Page ${pg.pageNumber} labeled image is missing or corrupted."
-                        }
-                        val origSha = ImageProcessor.computeSha256(orig)
-                        val labSha = ImageProcessor.computeSha256(lab)
-                        val base = "images/exam_${eIdx + 1}/paper_${pw.paper.paperNumber}/page_${pg.pageNumber}"
-                        val origEntry = "${base}_original.jpg"
-                        val labEntry = "${base}_labeled.jpg"
-                        entriesToWrite += origEntry to orig
-                        entriesToWrite += labEntry to lab
-                        backupPages += BackupPage(
-                            pageNumber = pg.pageNumber,
-                            createdAt = pg.createdAt,
-                            contentHash = pg.contentHash.ifEmpty { origSha },
-                            edits = pg.editParams(),
-                            originalZipEntry = origEntry,
-                            labeledZipEntry = labEntry,
-                            originalSha256 = origSha,
-                            labeledSha256 = labSha
-                        )
-                    }
-                    backupPapers += BackupPaper(
-                        paperNumber = pw.paper.paperNumber,
-                        createdAt = pw.paper.createdAt,
-                        updatedAt = pw.paper.updatedAt,
-                        pages = backupPages,
-                        displayName = pw.paper.displayName,
-                        sortOrder = pw.paper.sortOrder
-                    )
-                }
-            backupExams += BackupExam(
-                name = exam.name,
-                examDate = exam.examDate,
-                pagesPerPaper = exam.pagesPerPaper,
-                createdAt = exam.createdAt,
-                papers = backupPapers
-            )
-        }
-
-        val manifest = serialize(currentSettings, backupExams, includeImages = true)
-        val totalFiles = entriesToWrite.size
-        var written = 0
-        val out = context.contentResolver.openOutputStream(targetUri)
-            ?: error("Unable to open destination file for writing.")
-        out.use { rawOut ->
-            ZipOutputStream(BufferedOutputStream(rawOut)).use { zip ->
-                zip.putNextEntry(ZipEntry(MANIFEST_ENTRY))
-                zip.write(manifest.toByteArray(Charsets.UTF_8))
-                zip.closeEntry()
-
-                entriesToWrite.forEach { (entryName, file) ->
-                    zip.putNextEntry(ZipEntry(entryName))
-                    file.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
-                    written++
-                    onProgress(written, totalFiles)
-                }
-            }
-        }
-    }
-
-    suspend fun importFromUri(sourceUri: Uri): RestoreSummary = withContext(Dispatchers.IO) {
-        val raw = readBoundedUtf8(sourceUri)
-        val payload = parseAndValidate(raw, expectFullZip = false)
-
-        var paperCount = 0
-        var pageCount = 0
-        var examsRestored = 0
-
-        withContext(NonCancellable) {
-            database.withTransaction {
-                val existingSignatures = database.examDao().getAll()
-                    .map { "${it.name}|${it.examDate}|${it.pagesPerPaper}" }
-                    .toMutableSet()
-
-                payload.exams.forEach { exam ->
-                    val sig = "${exam.name}|${exam.examDate}|${exam.pagesPerPaper}"
-                    if (sig in existingSignatures) return@forEach
-                    val newExamId = database.examDao().insert(
-                        ExamEntity(
-                            name = exam.name,
-                            examDate = exam.examDate,
-                            pagesPerPaper = exam.pagesPerPaper,
-                            createdAt = exam.createdAt
-                        )
-                    )
-                    existingSignatures += sig
-                    examsRestored++
-                    exam.papers.forEach { paper ->
-                        database.paperDao().insert(
-                            PaperEntity(
-                                examId = newExamId,
-                                paperNumber = paper.paperNumber,
-                                createdAt = paper.createdAt,
-                                updatedAt = paper.updatedAt,
-                                displayName = paper.displayName,
-                                sortOrder = paper.sortOrder
-                            )
-                        )
-                        paperCount++
-                        pageCount += paper.pages.size
-                    }
-                }
-            }
-            settingsRepository.applyBackupSettings(payload.settings)
-        }
-        RestoreSummary(
-            examsRestored = examsRestored,
-            papersRestored = paperCount,
-            pagesMetadataRestored = pageCount,
-            imagesRestored = 0
-        )
-    }
-
-    suspend fun importFullZipFromUri(
-        sourceUri: Uri,
-        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
-    ): RestoreSummary = withContext(Dispatchers.IO) {
-        ImageProcessor.ensureStorageAvailable(context.filesDir, ImageProcessor.MIN_FREE_BYTES_SCAN)
-        val stagingDir = File(context.cacheDir, "backup_staging/restore_${System.nanoTime()}").apply { mkdirs() }
-        val stagingCanonical = stagingDir.canonicalPath + File.separator
-        val copiedFiles = mutableListOf<File>()
-        try {
-            // 1. Extract safely into staging dir with Zip Slip and ZIP bomb limits.
-            val input = context.contentResolver.openInputStream(sourceUri)
-                ?: error("Unable to open ZIP backup file.")
-            var entryCount = 0
-            var totalBytes = 0L
-            val extractedEntries = mutableSetOf<String>()
-            val buffer = ByteArray(8192)
-            input.use { rawIn ->
-                ZipInputStream(rawIn).use { zis ->
-                    while (true) {
-                        val entry = zis.nextEntry ?: break
-                        entryCount++
-                        require(entryCount <= MAX_ZIP_ENTRIES) { "ZIP backup contains too many entries." }
-                        if (entry.isDirectory) {
-                            zis.closeEntry()
-                            continue
-                        }
-                        val name = entry.name
-                        require(isSafeRelativeZipPath(name)) {
-                            "Rejected unsafe ZIP entry path: '$name'."
-                        }
-                        val target = File(stagingDir, name)
-                        require(target.canonicalPath.startsWith(stagingCanonical)) {
-                            "Rejected path traversal ZIP entry: '$name'."
-                        }
-                        target.parentFile?.mkdirs()
-                        var entryBytes = 0L
-                        val maxForThis = if (name == MANIFEST_ENTRY) MAX_BACKUP_BYTES.toLong() else MAX_ZIP_SINGLE_ENTRY_BYTES
-                        target.outputStream().use { out ->
-                            while (true) {
-                                val r = zis.read(buffer)
-                                if (r == -1) break
-                                entryBytes += r
-                                totalBytes += r
-                                require(entryBytes <= maxForThis) { "ZIP entry '$name' exceeds size limit." }
-                                require(totalBytes <= MAX_ZIP_TOTAL_BYTES) { "ZIP backup exceeds uncompressed size limit." }
-                                out.write(buffer, 0, r)
+            exams.forEachIndexed { eIdx, exam ->
+                val backupPapers = mutableListOf<BackupPaper>()
+                database.paperDao().getForExam(exam.id)
+                    .sortedWith(compareBy<PaperWithPages> { it.paper.sortOrder }.thenBy { it.paper.paperNumber })
+                    .forEach { pw ->
+                        val backupPages = mutableListOf<BackupPage>()
+                        pw.pages.sortedBy { it.pageNumber }.forEach { pg ->
+                            val orig = File(pg.originalPath)
+                            val lab = File(pg.labeledPath)
+                            check(ImageProcessor.isReadableImage(orig)) {
+                                "Cannot back up: ${exam.name} / ${pw.paper.effectiveTitle()} Page ${pg.pageNumber} original is missing or corrupted."
                             }
-                            out.flush()
+                            check(ImageProcessor.isReadableImage(lab)) {
+                                "Cannot back up: ${exam.name} / ${pw.paper.effectiveTitle()} Page ${pg.pageNumber} labeled image is missing or corrupted."
+                            }
+                            val origSha = ImageProcessor.computeSha256(orig)
+                            val labSha = ImageProcessor.computeSha256(lab)
+                            val base = "images/exam_${eIdx + 1}/paper_${pw.paper.paperNumber}/page_${pg.pageNumber}"
+                            val origEntry = "${base}_original.jpg"
+                            val labEntry = "${base}_labeled.jpg"
+                            entriesToWrite += origEntry to orig
+                            entriesToWrite += labEntry to lab
+                            backupPages += BackupPage(
+                                pageNumber = pg.pageNumber,
+                                createdAt = pg.createdAt,
+                                contentHash = pg.contentHash.ifEmpty { origSha },
+                                edits = pg.editParams(),
+                                originalZipEntry = origEntry,
+                                labeledZipEntry = labEntry,
+                                originalSha256 = origSha,
+                                labeledSha256 = labSha
+                            )
                         }
-                        extractedEntries += name
-                        zis.closeEntry()
+                        backupPapers += BackupPaper(
+                            paperNumber = pw.paper.paperNumber,
+                            createdAt = pw.paper.createdAt,
+                            updatedAt = pw.paper.updatedAt,
+                            pages = backupPages,
+                            displayName = pw.paper.displayName,
+                            sortOrder = pw.paper.sortOrder
+                        )
+                    }
+                backupExams += BackupExam(
+                    name = exam.name,
+                    examDate = exam.examDate,
+                    pagesPerPaper = exam.pagesPerPaper,
+                    createdAt = exam.createdAt,
+                    papers = backupPapers
+                )
+            }
+
+            val manifest = serialize(currentSettings, backupExams, includeImages = true)
+            val totalFiles = entriesToWrite.size
+            var written = 0
+            val out = context.contentResolver.openOutputStream(targetUri)
+                ?: error("Unable to open destination file for writing.")
+            out.use { rawOut ->
+                ZipOutputStream(BufferedOutputStream(rawOut)).use { zip ->
+                    zip.putNextEntry(ZipEntry(MANIFEST_ENTRY))
+                    zip.write(manifest.toByteArray(Charsets.UTF_8))
+                    zip.closeEntry()
+
+                    entriesToWrite.forEach { (entryName, file) ->
+                        zip.putNextEntry(ZipEntry(entryName))
+                        file.inputStream().use { it.copyTo(zip) }
+                        zip.closeEntry()
+                        written++
+                        onProgress(written, totalFiles)
                     }
                 }
             }
+        }
+    }
 
-            // 2. Parse and strictly validate manifest.json.
-            val manifestFile = File(stagingDir, MANIFEST_ENTRY)
-            require(manifestFile.isFile) { "ZIP backup is missing manifest.json." }
-            val payload = parseAndValidate(manifestFile.readText(Charsets.UTF_8), expectFullZip = true)
+    suspend fun importFromUri(
+        sourceUri: Uri,
+        conflictPolicy: BackupConflictPolicy = BackupConflictPolicy.FAIL
+    ): RestoreSummary = withContext(Dispatchers.IO) {
+        mutationMutex.withLock {
+            val raw = readBoundedUtf8(sourceUri)
+            val payload = parseAndValidate(raw, expectFullZip = false)
 
-            // 3. Validate EVERY referenced image file and SHA-256 checksum BEFORE modifying DB or filesDir.
-            val totalChecks = payload.exams.sumOf { e -> e.papers.sumOf { p -> p.pages.size * 2 } }
-            var checked = 0
-            payload.exams.forEach { exam ->
-                exam.papers.forEach { paper ->
-                    paper.pages.forEach { page ->
-                        require(page.originalZipEntry in extractedEntries && page.labeledZipEntry in extractedEntries) {
-                            "Missing image files in ZIP backup for '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
-                        }
-                        val orig = File(stagingDir, page.originalZipEntry)
-                        val lab = File(stagingDir, page.labeledZipEntry)
-                        require(ImageProcessor.isReadableImage(orig) && ImageProcessor.isReadableImage(lab)) {
-                            "Corrupted image in ZIP backup for '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
-                        }
-                        require(ImageProcessor.computeSha256(orig) == page.originalSha256) {
-                            "Checksum mismatch for original image in '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
-                        }
-                        checked++
-                        onProgress(checked, totalChecks)
-                        require(ImageProcessor.computeSha256(lab) == page.labeledSha256) {
-                            "Checksum mismatch for labeled image in '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
-                        }
-                        checked++
-                        onProgress(checked, totalChecks)
-                    }
-                }
-            }
-
-            // 4. Commit all validated exams, papers, pages, and image files atomically.
-            var examsRestored = 0
             var paperCount = 0
             var pageCount = 0
-            var imagesRestored = 0
+            var examsRestored = 0
+            var examsRenamed = 0
+            var examsSkipped = 0
+            val conflicts = mutableListOf<String>()
 
             withContext(NonCancellable) {
                 database.withTransaction {
-                    val existingSignatures = database.examDao().getAll()
-                        .map { "${it.name}|${it.examDate}|${it.pagesPerPaper}" }
-                        .toMutableSet()
+                    val existingExams = database.examDao().getAll()
+                    val existingSignatures = existingExams.map { examSignature(it.name, it.examDate, it.pagesPerPaper) }.toMutableSet()
+                    val conflictingNames = payload.exams
+                        .filter { examSignature(it.name, it.examDate, it.pagesPerPaper) in existingSignatures }
+                        .map { it.name }
+                    if (conflictingNames.isNotEmpty() && conflictPolicy == BackupConflictPolicy.FAIL) {
+                        throw BackupConflictException(conflictingNames)
+                    }
 
                     payload.exams.forEach { exam ->
-                        val sig = "${exam.name}|${exam.examDate}|${exam.pagesPerPaper}"
-                        if (sig in existingSignatures) return@forEach
+                        val sig = examSignature(exam.name, exam.examDate, exam.pagesPerPaper)
+                        val hasConflict = sig in existingSignatures
+                        if (hasConflict) {
+                            conflicts += exam.name
+                            if (conflictPolicy == BackupConflictPolicy.SKIP_EXISTING) {
+                                examsSkipped++
+                                return@forEach
+                            }
+                        }
+                        val targetName = if (hasConflict && conflictPolicy == BackupConflictPolicy.RENAME_DUPLICATES) {
+                            examsRenamed++
+                            uniqueRestoredExamName(exam.name, exam.examDate, exam.pagesPerPaper, existingSignatures)
+                        } else {
+                            exam.name
+                        }
                         val newExamId = database.examDao().insert(
                             ExamEntity(
-                                name = exam.name,
+                                name = targetName,
                                 examDate = exam.examDate,
                                 pagesPerPaper = exam.pagesPerPaper,
                                 createdAt = exam.createdAt
                             )
                         )
-                        existingSignatures += sig
+                        existingSignatures += examSignature(targetName, exam.examDate, exam.pagesPerPaper)
                         examsRestored++
                         exam.papers.forEach { paper ->
-                            val newPaperId = database.paperDao().insert(
+                            database.paperDao().insert(
                                 PaperEntity(
                                     examId = newExamId,
                                     paperNumber = paper.paperNumber,
@@ -652,69 +562,290 @@ class BackupManager(
                                 )
                             )
                             paperCount++
-                            val destDir = File(context.filesDir, "scans/exam_$newExamId/paper_${paper.paperNumber}").apply { mkdirs() }
-                            paper.pages.forEach { pg ->
-                                val token = "${System.currentTimeMillis()}_${System.nanoTime() % 100_000}"
-                                val destOrig = File(destDir, "page_${pg.pageNumber}_${token}_original.jpg")
-                                val destLab = File(destDir, "page_${pg.pageNumber}_${token}_labeled.jpg")
-                                File(stagingDir, pg.originalZipEntry).copyTo(destOrig, overwrite = true)
-                                copiedFiles += destOrig
-                                File(stagingDir, pg.labeledZipEntry).copyTo(destLab, overwrite = true)
-                                copiedFiles += destLab
-                                database.pageDao().insert(
-                                    PageEntity(
-                                        paperId = newPaperId,
-                                        pageNumber = pg.pageNumber,
-                                        originalPath = destOrig.absolutePath,
-                                        labeledPath = destLab.absolutePath,
-                                        createdAt = pg.createdAt,
-                                        contentHash = pg.contentHash.ifEmpty { pg.originalSha256 },
-                                        editRotation = pg.edits.rotation,
-                                        editStraighten = pg.edits.straighten,
-                                        editFilter = pg.edits.filter,
-                                        editContrast = pg.edits.contrast,
-                                        editBrightness = pg.edits.brightness,
-                                        editCropLeft = pg.edits.cropLeft,
-                                        editCropTop = pg.edits.cropTop,
-                                        editCropRight = pg.edits.cropRight,
-                                        editCropBottom = pg.edits.cropBottom
-                                    )
-                                )
-                                pageCount++
-                                imagesRestored += 2
-                            }
+                            pageCount += paper.pages.size
                         }
                     }
                 }
-                settingsRepository.applyBackupSettings(payload.settings)
             }
-
+            val settingsWarning = applySettingsSafely(payload.settings)
             RestoreSummary(
                 examsRestored = examsRestored,
                 papersRestored = paperCount,
                 pagesMetadataRestored = pageCount,
-                imagesRestored = imagesRestored
+                imagesRestored = 0,
+                examsRenamed = examsRenamed,
+                examsSkipped = examsSkipped,
+                conflicts = conflicts,
+                settingsWarning = settingsWarning
             )
-        } catch (t: Throwable) {
-            withContext(NonCancellable) {
-                copiedFiles.forEach { it.delete() }
+        }
+    }
+
+    suspend fun importFullZipFromUri(
+        sourceUri: Uri,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> },
+        conflictPolicy: BackupConflictPolicy = BackupConflictPolicy.FAIL
+    ): RestoreSummary = withContext(Dispatchers.IO) {
+        mutationMutex.withLock {
+            ImageProcessor.ensureStorageAvailable(context.filesDir, ImageProcessor.MIN_FREE_BYTES_SCAN)
+            val stagingDir = File(context.cacheDir, "backup_staging/restore_${System.nanoTime()}").apply { mkdirs() }
+            val stagingCanonical = stagingDir.canonicalPath + File.separator
+            val copiedFiles = mutableListOf<File>()
+            var dbCommitted = false
+            try {
+                // 1. Extract safely into staging dir with Zip Slip and ZIP bomb limits.
+                val input = context.contentResolver.openInputStream(sourceUri)
+                    ?: error("Unable to open ZIP backup file.")
+                var entryCount = 0
+                var totalBytes = 0L
+                val extractedEntries = mutableSetOf<String>()
+                val buffer = ByteArray(8192)
+                input.use { rawIn ->
+                    ZipInputStream(rawIn).use { zis ->
+                        while (true) {
+                            val entry = zis.nextEntry ?: break
+                            entryCount++
+                            require(entryCount <= MAX_ZIP_ENTRIES) { "ZIP backup contains too many entries." }
+                            if (entry.isDirectory) {
+                                zis.closeEntry()
+                                continue
+                            }
+                            val name = entry.name
+                            require(isSafeRelativeZipPath(name)) {
+                                "Rejected unsafe ZIP entry path: '$name'."
+                            }
+                            val target = File(stagingDir, name)
+                            require(target.canonicalPath.startsWith(stagingCanonical)) {
+                                "Rejected path traversal ZIP entry: '$name'."
+                            }
+                            target.parentFile?.mkdirs()
+                            var entryBytes = 0L
+                            val maxForThis = if (name == MANIFEST_ENTRY) MAX_BACKUP_BYTES.toLong() else MAX_ZIP_SINGLE_ENTRY_BYTES
+                            target.outputStream().use { out ->
+                                while (true) {
+                                    val r = zis.read(buffer)
+                                    if (r == -1) break
+                                    entryBytes += r
+                                    totalBytes += r
+                                    require(entryBytes <= maxForThis) { "ZIP entry '$name' exceeds size limit." }
+                                    require(totalBytes <= MAX_ZIP_TOTAL_BYTES) { "ZIP backup exceeds uncompressed size limit." }
+                                    out.write(buffer, 0, r)
+                                }
+                                out.flush()
+                            }
+                            extractedEntries += name
+                            zis.closeEntry()
+                        }
+                    }
+                }
+
+                // Ensure destination storage can accommodate the actual uncompressed backup size + buffer.
+                ImageProcessor.ensureStorageAvailable(
+                    context.filesDir,
+                    totalBytes + ImageProcessor.MIN_FREE_BYTES_SCAN
+                )
+
+                // 2. Parse and strictly validate manifest.json.
+                val manifestFile = File(stagingDir, MANIFEST_ENTRY)
+                require(manifestFile.isFile) { "ZIP backup is missing manifest.json." }
+                val payload = parseAndValidate(manifestFile.readText(Charsets.UTF_8), expectFullZip = true)
+
+                // 3. Validate EVERY referenced image file and SHA-256 checksum BEFORE modifying DB or filesDir.
+                val totalChecks = payload.exams.sumOf { e -> e.papers.sumOf { p -> p.pages.size * 2 } }
+                var checked = 0
+                payload.exams.forEach { exam ->
+                    exam.papers.forEach { paper ->
+                        paper.pages.forEach { page ->
+                            require(page.originalZipEntry in extractedEntries && page.labeledZipEntry in extractedEntries) {
+                                "Missing image files in ZIP backup for '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
+                            }
+                            val orig = File(stagingDir, page.originalZipEntry)
+                            val lab = File(stagingDir, page.labeledZipEntry)
+                            require(ImageProcessor.isReadableImage(orig) && ImageProcessor.isReadableImage(lab)) {
+                                "Corrupted image in ZIP backup for '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
+                            }
+                            require(ImageProcessor.computeSha256(orig) == page.originalSha256) {
+                                "Checksum mismatch for original image in '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
+                            }
+                            checked++
+                            onProgress(checked, totalChecks)
+                            require(ImageProcessor.computeSha256(lab) == page.labeledSha256) {
+                                "Checksum mismatch for labeled image in '${exam.name}' Paper ${paper.paperNumber} Page ${page.pageNumber}."
+                            }
+                            checked++
+                            onProgress(checked, totalChecks)
+                        }
+                    }
+                }
+
+                // 4. Commit all validated exams, papers, pages, and image files atomically.
+                var examsRestored = 0
+                var paperCount = 0
+                var pageCount = 0
+                var imagesRestored = 0
+                var examsRenamed = 0
+                var examsSkipped = 0
+                val conflicts = mutableListOf<String>()
+
+                withContext(NonCancellable) {
+                    database.withTransaction {
+                        val existingSignatures = database.examDao().getAll()
+                            .map { examSignature(it.name, it.examDate, it.pagesPerPaper) }
+                            .toMutableSet()
+
+                        val conflictingNames = payload.exams
+                            .filter { examSignature(it.name, it.examDate, it.pagesPerPaper) in existingSignatures }
+                            .map { it.name }
+                        if (conflictingNames.isNotEmpty() && conflictPolicy == BackupConflictPolicy.FAIL) {
+                            throw BackupConflictException(conflictingNames)
+                        }
+
+                        payload.exams.forEach { exam ->
+                            val sig = examSignature(exam.name, exam.examDate, exam.pagesPerPaper)
+                            val hasConflict = sig in existingSignatures
+                            if (hasConflict) {
+                                conflicts += exam.name
+                                if (conflictPolicy == BackupConflictPolicy.SKIP_EXISTING) {
+                                    examsSkipped++
+                                    return@forEach
+                                }
+                            }
+                            val targetName = if (hasConflict && conflictPolicy == BackupConflictPolicy.RENAME_DUPLICATES) {
+                                examsRenamed++
+                                uniqueRestoredExamName(exam.name, exam.examDate, exam.pagesPerPaper, existingSignatures)
+                            } else {
+                                exam.name
+                            }
+                            val newExamId = database.examDao().insert(
+                                ExamEntity(
+                                    name = targetName,
+                                    examDate = exam.examDate,
+                                    pagesPerPaper = exam.pagesPerPaper,
+                                    createdAt = exam.createdAt
+                                )
+                            )
+                            existingSignatures += examSignature(targetName, exam.examDate, exam.pagesPerPaper)
+                            examsRestored++
+                            exam.papers.forEach { paper ->
+                                val newPaperId = database.paperDao().insert(
+                                    PaperEntity(
+                                        examId = newExamId,
+                                        paperNumber = paper.paperNumber,
+                                        createdAt = paper.createdAt,
+                                        updatedAt = paper.updatedAt,
+                                        displayName = paper.displayName,
+                                        sortOrder = paper.sortOrder
+                                    )
+                                )
+                                paperCount++
+                                val destDir = File(context.filesDir, "scans/exam_$newExamId/paper_${paper.paperNumber}").apply { mkdirs() }
+                                paper.pages.forEach { pg ->
+                                    val destOrig = ImageProcessor.newImmutablePageFile(destDir, pg.pageNumber, "original")
+                                    val destLab = ImageProcessor.newImmutablePageFile(destDir, pg.pageNumber, "labeled")
+                                    File(stagingDir, pg.originalZipEntry).copyTo(destOrig, overwrite = true)
+                                    copiedFiles += destOrig
+                                    File(stagingDir, pg.labeledZipEntry).copyTo(destLab, overwrite = true)
+                                    copiedFiles += destLab
+                                    database.pageDao().insert(
+                                        PageEntity(
+                                            paperId = newPaperId,
+                                            pageNumber = pg.pageNumber,
+                                            originalPath = destOrig.absolutePath,
+                                            labeledPath = destLab.absolutePath,
+                                            createdAt = pg.createdAt,
+                                            contentHash = pg.contentHash.ifEmpty { pg.originalSha256 },
+                                            editRotation = pg.edits.rotation,
+                                            editStraighten = pg.edits.straighten,
+                                            editFilter = pg.edits.filter,
+                                            editContrast = pg.edits.contrast,
+                                            editBrightness = pg.edits.brightness,
+                                            editCropLeft = pg.edits.cropLeft,
+                                            editCropTop = pg.edits.cropTop,
+                                            editCropRight = pg.edits.cropRight,
+                                            editCropBottom = pg.edits.cropBottom
+                                        )
+                                    )
+                                    pageCount++
+                                    imagesRestored += 2
+                                }
+                            }
+                        }
+                    }
+                    // CRITICAL: Mark committed immediately after Room transaction succeeds so no
+                    // post-commit error (e.g., DataStore settings update) can ever delete committed images!
+                    dbCommitted = true
+                }
+
+                val settingsWarning = applySettingsSafely(payload.settings)
+
+                RestoreSummary(
+                    examsRestored = examsRestored,
+                    papersRestored = paperCount,
+                    pagesMetadataRestored = pageCount,
+                    imagesRestored = imagesRestored,
+                    examsRenamed = examsRenamed,
+                    examsSkipped = examsSkipped,
+                    conflicts = conflicts,
+                    settingsWarning = settingsWarning
+                )
+            } catch (t: Throwable) {
+                if (!dbCommitted) {
+                    withContext(NonCancellable) {
+                        copiedFiles.forEach { it.delete() }
+                    }
+                }
+                throw t
+            } finally {
+                stagingDir.deleteRecursively()
             }
-            throw t
-        } finally {
-            stagingDir.deleteRecursively()
         }
     }
 
     suspend fun importAutoFromUri(
         sourceUri: Uri,
-        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> },
+        conflictPolicy: BackupConflictPolicy = BackupConflictPolicy.FAIL
     ): RestoreSummary = withContext(Dispatchers.IO) {
         val header = ByteArray(4)
         val isZip = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
             val r = stream.read(header)
             r >= 2 && header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()
         } ?: false
-        if (isZip) importFullZipFromUri(sourceUri, onProgress) else importFromUri(sourceUri)
+        if (isZip) {
+            importFullZipFromUri(sourceUri, onProgress, conflictPolicy)
+        } else {
+            importFromUri(sourceUri, conflictPolicy)
+        }
+    }
+
+    private suspend fun applySettingsSafely(settings: AppSettings): String? {
+        return try {
+            postCommitSettingsHookForTest?.invoke()
+            settingsRepository.applyBackupSettings(settings)
+            null
+        } catch (t: Throwable) {
+            t.message ?: "Settings could not be updated after restoring exams."
+        }
+    }
+
+    private fun examSignature(name: String, date: String, pagesPerPaper: Int): String =
+        "$name|$date|$pagesPerPaper"
+
+    private fun uniqueRestoredExamName(
+        baseName: String,
+        date: String,
+        pagesPerPaper: Int,
+        existingSignatures: Set<String>
+    ): String {
+        var index = 1
+        while (true) {
+            val suffix = if (index == 1) " (Restored)" else " (Restored $index)"
+            val candidate = (baseName.take(MAX_NAME_LENGTH - suffix.length) + suffix).trim()
+            if (examSignature(candidate, date, pagesPerPaper) !in existingSignatures) {
+                return candidate
+            }
+            index++
+        }
     }
 
     private fun readBoundedUtf8(uri: Uri): String {
