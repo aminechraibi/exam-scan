@@ -1,0 +1,407 @@
+name: Android CI & Automatic Release
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: examscan-ci-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI Build, Test, Lint & R8
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle & validate wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          validate-wrappers: true
+
+      - name: Accept Android SDK licenses
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      - name: Ensure debug keystore
+        run: |
+          set -euo pipefail
+          if [ -f debug.keystore ]; then
+            echo "Using repository debug.keystore"
+          elif [ -f debug.keystore.base64 ]; then
+            base64 --decode < debug.keystore.base64 > debug.keystore
+            keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+            echo "Restored debug.keystore from debug.keystore.base64"
+          else
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated fallback debug.keystore"
+          fi
+
+      - name: Assemble debug, run unit tests, lint, and verify R8
+        run: |
+          set -euo pipefail
+          run_with_retry() {
+            local max_attempts=3
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Command failed after ${max_attempts} attempts: $*"
+                return 1
+              fi
+              echo "Attempt ${attempt} failed, retrying in $((attempt * 10))s..."
+              sleep $((attempt * 10))
+              attempt=$((attempt + 1))
+            done
+          }
+          run_with_retry ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug :app:minifyReleaseWithR8 --stacktrace
+
+      - name: Upload CI reports & debug APK
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: examscan-ci-reports
+          retention-days: 30
+          if-no-files-found: ignore
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+
+  check-version:
+    name: Check Release Version
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.compare.outputs.should_release }}
+      version_name: ${{ steps.compare.outputs.version_name }}
+      version_code: ${{ steps.compare.outputs.version_code }}
+      tag: ${{ steps.compare.outputs.tag }}
+    steps:
+      - name: Checkout repository with tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare Gradle version with latest published release
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)"
+          APP_ID="$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ] || [ -z "$APP_ID" ]; then
+            echo "ERROR: Could not resolve versionName, versionCode, or applicationId from app/build.gradle.kts"
+            exit 1
+          fi
+
+          TAG="v${VERSION_NAME}"
+          echo "Resolved Gradle version: name=${VERSION_NAME}, code=${VERSION_CODE}, appId=${APP_ID}, tag=${TAG}"
+
+          LATEST_TAG="$(gh release view --repo "$REPO" --json tagName --jq '.tagName' 2>/dev/null || true)"
+          echo "Latest published release tag: ${LATEST_TAG:-<none>}"
+
+          SHOULD_RELEASE="false"
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No previous release found; initial release will be published."
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "ERROR: Tag ${TAG} already exists locally/remotely without a published release."
+              exit 1
+            fi
+            SHOULD_RELEASE="true"
+          elif [ "$LATEST_TAG" = "$TAG" ]; then
+            echo "Version unchanged (${TAG}); skipping release publication."
+            SHOULD_RELEASE="false"
+          else
+            LATEST_VER="${LATEST_TAG#v}"
+            cmp_result="$(python3 - "$LATEST_VER" "$VERSION_NAME" <<'PY'
+          import sys
+          def parse(v):
+              parts = v.split(".")
+              if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                  raise ValueError(f"Non-semver version: {v}")
+              return tuple(int(p) for p in parts)
+          old_v = parse(sys.argv[1])
+          new_v = parse(sys.argv[2])
+          print("higher" if new_v > old_v else ("equal" if new_v == old_v else "lower"))
+          PY
+          )"
+            if [ "$cmp_result" != "higher" ]; then
+              echo "ERROR: Version ${VERSION_NAME} is not strictly greater than latest release ${LATEST_VER} (${cmp_result})."
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "ERROR: Conflicting tag ${TAG} already exists. Do not tag manually before CI runs."
+              exit 1
+            fi
+            SHOULD_RELEASE="true"
+          fi
+
+          {
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build Signed APK & Publish Release
+    runs-on: ubuntu-latest
+    needs: [ ci, check-version ]
+    if: needs.check-version.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    concurrency:
+      group: examscan-publish-release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle & validate wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          validate-wrappers: true
+
+      - name: Accept Android SDK licenses
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      - name: Validate signing secrets and decode keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var_name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var_name:-}" ]; then
+              echo "ERROR: Missing required GitHub secret: ${var_name}"
+              exit 1
+            fi
+          done
+          KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" >/dev/null
+          echo "Keystore integrity and alias verified."
+
+      - name: Build signed release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify APK signature, metadata, and scan for credentials
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          EXPECTED_VERSION_NAME: ${{ needs.check-version.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ needs.check-version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_PATH"
+
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n1)"
+          APKSIGNER="${BUILD_TOOLS}/apksigner"
+          AAPT2="${BUILD_TOOLS}/aapt2"
+
+          KS_FP="$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+            | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*([0-9A-Fa-f:]+).*/\1/p' | head -n1 | tr -d ':' | tr 'A-F' 'a-f')"
+          APK_VERIFY="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          echo "$APK_VERIFY"
+          APK_FP="$(printf '%s\n' "$APK_VERIFY" \
+            | sed -nE 's/.*SHA-256 digest:[[:space:]]*([0-9A-Fa-f]+).*/\1/p' | head -n1 | tr 'A-F' 'a-f')"
+
+          if [ -z "$KS_FP" ] || [ "$KS_FP" != "$APK_FP" ]; then
+            echo "ERROR: APK certificate fingerprint mismatch (keystore=${KS_FP:-none}, apk=${APK_FP:-none})."
+            exit 1
+          fi
+          echo "Verified APK signing certificate matches release keystore."
+
+          BADGING="$("$AAPT2" dump badging "$APK_PATH")"
+          echo "$BADGING" | head -n 5
+          echo "$BADGING" | grep -q "name='com.example.examscan'"
+          echo "$BADGING" | grep -q "versionName='${EXPECTED_VERSION_NAME}'"
+          echo "$BADGING" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"
+          if echo "$BADGING" | grep -q "application-debuggable"; then
+            echo "ERROR: Release APK is marked debuggable!"
+            exit 1
+          fi
+
+          # Scan APK entries, DEX strings, resources, and assets for prohibited credential patterns.
+          python3 - "$APK_PATH" <<'PY'
+          import re, sys, zipfile
+          apk = sys.argv[1]
+          patterns = {
+              "Google API key (AIza)": re.compile(rb"AIza[0-9A-Za-z_-]{35}"),
+              "OpenAI/secret key (sk-)": re.compile(rb"sk-[A-Za-z0-9]{20,}"),
+              "GitHub token (ghp_)": re.compile(rb"ghp_[A-Za-z0-9]{30,}"),
+              "GitHub PAT": re.compile(rb"github_pat_[A-Za-z0-9_]{30,}"),
+              "AWS access key": re.compile(rb"AKIA[0-9A-Z]{16}"),
+              "Private key block": re.compile(rb"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+          }
+          findings = []
+          with zipfile.ZipFile(apk, "r") as zf:
+              for name in zf.namelist():
+                  if any(name.endswith(ext) for ext in (".dex", ".xml", ".json", ".properties", ".txt", ".arsc")) or name.startswith("assets/"):
+                      data = zf.read(name)
+                      for label, rx in patterns.items():
+                          if rx.search(data):
+                              findings.append((name, label))
+          if findings:
+              for n, lbl in findings:
+                  print(f"ERROR: Potential embedded credential [{lbl}] found in {n}")
+              sys.exit(1)
+          print("Credential pattern scan completed with no matches (not a guarantee of absence).")
+          PY
+
+      - name: Prepare release APK, checksum, and release notes
+        env:
+          VERSION_NAME: ${{ needs.check-version.outputs.version_name }}
+          VERSION_CODE: ${{ needs.check-version.outputs.version_code }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OUT_APK="exam-scan-v${VERSION_NAME}-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$OUT_APK"
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          sha256sum -c "${OUT_APK}.sha256"
+          ls -lh "$OUT_APK" "${OUT_APK}.sha256"
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## ExamScan ${TAG} (build ${VERSION_CODE})"
+            echo ""
+            if [ -f CHANGELOG.md ]; then
+              awk -v ver="## [${VERSION_NAME}]" '
+                index($0, ver) == 1 { capture = 1; next }
+                capture && /^## \[/ { exit }
+                capture { print }
+              ' CHANGELOG.md
+              echo ""
+            fi
+            echo "### Installation"
+            echo "- Minimum Android version: Android 6.0 (API 23)"
+            echo "- Download \`${OUT_APK}\` and install it directly on your device (enable \"Install unknown apps\" if prompted)."
+            echo ""
+            echo "### Checksum Verification (SHA-256)"
+            echo "\`\`\`bash"
+            cat "${OUT_APK}.sha256"
+            echo "sha256sum -c ${OUT_APK}.sha256"
+            echo "\`\`\`"
+          } > "$NOTES_FILE"
+
+      - name: Upload release artifacts (30-day retention)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: exam-scan-v${{ needs.check-version.outputs.version_name }}-release
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            exam-scan-v${{ needs.check-version.outputs.version_name }}-release.apk
+            exam-scan-v${{ needs.check-version.outputs.version_name }}-release.apk.sha256
+
+      - name: Create and push git tag
+        env:
+          TAG: ${{ needs.check-version.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+            echo "ERROR: Remote tag ${TAG} already exists; refusing to overwrite."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$TARGET_SHA" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          name: ExamScan ${{ needs.check-version.outputs.tag }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          fail_on_unmatched_files: true
+          make_latest: "true"
+          draft: false
+          prerelease: false
+          files: |
+            exam-scan-v${{ needs.check-version.outputs.version_name }}-release.apk
+            exam-scan-v${{ needs.check-version.outputs.version_name }}-release.apk.sha256
+
+      - name: Verify published release assets and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          VERSION_NAME: ${{ needs.check-version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          OUT_APK="exam-scan-v${VERSION_NAME}-release.apk"
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          mkdir -p "$VERIFY_DIR"
+          gh release view "$TAG" --repo "$REPO" --json tagName,assets
+          gh release download "$TAG" --repo "$REPO" --dir "$VERIFY_DIR" --pattern "${OUT_APK}" --pattern "${OUT_APK}.sha256"
+          (cd "$VERIFY_DIR" && sha256sum -c "${OUT_APK}.sha256")
+          rm -rf "$VERIFY_DIR"
+          echo "Published release ${TAG} verified successfully."
+
+      - name: Clean up temporary signing files
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/release.jks" "${RUNNER_TEMP}/release-notes.md"

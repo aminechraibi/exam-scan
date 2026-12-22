@@ -1,0 +1,127 @@
+<resources>
+    <string name="app_name">ExamScan</string>
+    <string name="app_tagline">Fast exam paper capture</string>
+
+    <!-- Navigation & Common Actions -->
+    <string name="action_back">Back</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_close">Close</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_create">Create</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_ok">OK</string>
+    <string name="action_save">Save</string>
+    <string name="action_share">Share</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_view">View</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_more_options">More options</string>
+    <string name="action_open_link">Open link</string>
+
+    <!-- Home -->
+    <string name="home_new_exam">New exam</string>
+    <string name="home_empty_title">No exams yet</string>
+    <string name="home_empty_body">Create an exam folder, set the expected pages, then start scanning.</string>
+    <string name="dialog_create_exam_title">Create exam</string>
+    <string name="label_exam_name">Exam name</string>
+    <string name="label_exam_date">Date (YYYY-MM-DD)</string>
+    <string name="label_pages_per_paper">Pages per paper</string>
+    <string name="dialog_confirm_delete_title">Confirm deletion</string>
+    <string name="dialog_confirm_delete_body">This cannot be undone.</string>
+
+    <!-- Exam & Scanning -->
+    <string name="exam_scan_paper">Scan paper</string>
+    <string name="exam_bulk_scan">Bulk scan</string>
+    <string name="exam_export_pdf">Export PDF</string>
+    <string name="exam_export_zip">Export images ZIP</string>
+    <string name="exam_empty_title">Ready to scan</string>
+    <string name="exam_empty_body">Use Scan paper for one submission or the upper button for a continuous bulk session.</string>
+    <string name="exam_scanner_error">Scanner error</string>
+    <string name="exam_export_preparing">Preparing export</string>
+    <string name="exam_export_checking">Creating and checking the file…</string>
+    <string name="exam_export_ready">Export ready</string>
+    <string name="exam_export_ready_body">Save the file to your device or share it with another app.</string>
+    <string name="exam_saving_scan">Saving scan…</string>
+    <string name="exam_saving_bulk">Saving and grouping bulk pages…</string>
+
+    <!-- Paper & Image Editor -->
+    <string name="paper_editor_title">Paper editor</string>
+    <string name="paper_add_page">Add page</string>
+    <string name="paper_empty_title">No pages</string>
+    <string name="paper_empty_body">Add a scanned page.</string>
+    <string name="page_retake">Retake</string>
+    <string name="page_edit">Edit image</string>
+    <string name="page_insert_after">Insert after</string>
+    <string name="page_delete">Delete</string>
+    <string name="editor_title">Edit captured page</string>
+    <string name="editor_apply">Apply edits</string>
+    <string name="editor_applying">Applying edits</string>
+    <string name="editor_failed">Edit failed</string>
+    <string name="filter_original">Original</string>
+    <string name="filter_grayscale">Grayscale</string>
+    <string name="filter_high_contrast">Contrast</string>
+    <string name="editor_rotate_left">Rotate left</string>
+    <string name="editor_rotate_right">Rotate right</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_theme_label">Theme</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_system">System</string>
+    <string name="settings_defaults">Defaults</string>
+    <string name="settings_default_pages">Default pages per paper</string>
+    <string name="settings_default_pages_desc">Pre-filled when creating a new exam folder.</string>
+    <string name="settings_default_filter">Default image filter</string>
+    <string name="settings_default_filter_desc">Initial filter selected in the page editor.</string>
+    <string name="settings_decrease_pages">Decrease default pages</string>
+    <string name="settings_increase_pages">Increase default pages</string>
+
+    <!-- Backup & Data -->
+    <string name="settings_data_backup">Data &amp; Backup</string>
+    <string name="backup_export_title">Export JSON backup</string>
+    <string name="backup_export_desc">Save exam folders, paper metadata, and settings. Scan JPEG files are exported as PDF or ZIP per exam.</string>
+    <string name="backup_restore_title">Restore JSON backup</string>
+    <string name="backup_restore_desc">Validate and import exam metadata and settings from a backup file.</string>
+    <string name="backup_clear_all_title">Clear all local data</string>
+    <string name="backup_clear_all_desc">Delete all exams, scanned images, and cached exports from this device.</string>
+    <string name="backup_clear_confirm_title">Clear all ExamScan data?</string>
+    <string name="backup_clear_confirm_body">This permanently removes every exam folder, scanned paper, page image, and cached export stored on this device.</string>
+    <string name="backup_exported_msg">Backup saved successfully.</string>
+    <string name="backup_restored_msg">Backup restored (%1$d exams).</string>
+    <string name="backup_cleared_msg">All local exam data cleared.</string>
+    <string name="backup_failed_msg">Backup error: %1$s</string>
+    <string name="restore_failed_msg">Restore failed: %1$s</string>
+
+    <!-- Diagnostics -->
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_subtitle">Opt-in logs capture errors, warnings, crashes, and device state. Recurring errors are deduplicated and capped at 500 KB. Scan images, exam names, credentials, and file paths are excluded.</string>
+    <string name="diagnostics_enable">Enable diagnostics</string>
+    <string name="diagnostics_on_desc">Capturing enabled diagnostic categories</string>
+    <string name="diagnostics_off_desc">No diagnostic events are stored</string>
+    <string name="diagnostics_categories">Event categories</string>
+    <string name="diagnostics_checkpoint">Record checkpoint</string>
+    <string name="diagnostics_share_log">Share log</string>
+    <string name="diagnostics_viewer_title">Diagnostic report</string>
+    <string name="diagnostics_empty_log">No diagnostic events recorded yet.</string>
+    <string name="diagnostics_copied">Diagnostic report copied.</string>
+    <string name="diagnostics_saved">Diagnostic report saved.</string>
+    <string name="diagnostics_cleared">Diagnostic logs cleared.</string>
+    <string name="diagnostics_no_share_app">No app available to share logs.</string>
+
+    <!-- About -->
+    <string name="settings_about">About</string>
+    <string name="about_version">Version %1$s</string>
+    <string name="about_min_android">Requires Android 6.0 (API 23) or newer</string>
+    <string name="about_github_repo">GitHub repository</string>
+    <string name="about_github_releases">Releases &amp; downloads</string>
+    <string name="error_no_browser">No browser or compatible app found to open this link.</string>
+    <string name="error_no_share_app">No app available to share this file.</string>
+
+    <!-- Support -->
+    <string name="support_heading">Support</string>
+    <string name="support_message">Found this useful? A coffee goes a long way ☕</string>
+    <string name="support_button">Buy Me a Coffee</string>
+</resources>

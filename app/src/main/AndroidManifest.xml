@@ -3,7 +3,9 @@
     <application
         android:name=".ExamScanApplication"
         android:allowBackup="true"
-        android:label="ExamScan"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
         android:theme="@style/Theme.ExamScan"
         android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true">
