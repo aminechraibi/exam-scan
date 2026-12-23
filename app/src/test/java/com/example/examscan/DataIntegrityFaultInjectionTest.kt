@@ -455,6 +455,119 @@ class DataIntegrityFaultInjectionTest {
         }
     }
 
+    @Test
+    fun `missing corrupted and partial single-paper imports leave no files temp files or empty dirs`() = runBlocking {
+        val examId = repo.createExam("Rollback Dirs", "2026-12-23", 2)
+        val missing = Uri.fromFile(File(inputDir, "missing.jpg"))
+        assertThrows(Throwable::class.java) {
+            runBlocking { repo.addSinglePaper(examId, listOf(missing)) }
+        }
+        assertTrue(db.paperDao().getForExam(examId).isEmpty())
+        assertFalse(File(context.filesDir, "scans/exam_$examId/paper_1").exists())
+        assertFalse(File(context.filesDir, "scans/exam_$examId").exists())
+
+        val invalid = File(inputDir, "invalid.jpg").apply { writeText("not an image") }
+        assertThrows(Throwable::class.java) {
+            runBlocking { repo.addSinglePaper(examId, listOf(Uri.fromFile(invalid))) }
+        }
+        assertTrue(db.paperDao().getForExam(examId).isEmpty())
+        assertFalse(File(context.filesDir, "scans/exam_$examId/paper_1").exists())
+        assertFalse(File(context.filesDir, "scans/exam_$examId").exists())
+
+        val valid = createJpegUri("valid_page_1", Color.GREEN)
+        assertThrows(Throwable::class.java) {
+            runBlocking { repo.addSinglePaper(examId, listOf(valid, Uri.fromFile(invalid))) }
+        }
+        assertTrue(db.paperDao().getForExam(examId).isEmpty())
+        assertFalse(File(context.filesDir, "scans/exam_$examId/paper_1").exists())
+        assertFalse(File(context.filesDir, "scans/exam_$examId").exists())
+        val scansRoot = File(context.filesDir, "scans")
+        val leftovers = if (scansRoot.exists()) scansRoot.walkTopDown().filter { it.isFile }.toList() else emptyList()
+        assertTrue("Expected zero leftover/temp files, found: $leftovers", leftovers.isEmpty())
+        Unit
+    }
+
+    @Test
+    fun `pending scan request keeps result URIs on staging failure and stays idempotent on retry`() = runBlocking {
+        val store = PendingScanStore(context)
+        store.clearAll()
+        try {
+            val examId = repo.createExam("Recovery Gap", "2026-12-23", 2)
+            val missing = Uri.fromFile(File(inputDir, "gone_before_stage.jpg"))
+            val req = PendingScanRequest(kind = PendingScanKind.SINGLE, examId = examId, pagesPerPaper = 2)
+            store.saveRequest(req)
+
+            // Persist ML Kit result URIs synchronously before staging.
+            val withUris = store.attachResultUris(req, listOf(missing))
+            assertEquals(req.requestId, store.readRequest()?.requestId)
+            assertEquals(listOf(missing.toString()), store.readRequest()?.resultUris)
+
+            // Failed staging must NOT clear active_request or leave staged files behind.
+            assertThrows(Throwable::class.java) {
+                runBlocking { store.stageIncomingBatch(withUris, listOf(missing), batchId = withUris.requestId) }
+            }
+            store.recordRequestError(withUris.requestId, "Missing source")
+            val stillPending = store.readRequest()
+            assertNotNull(stillPending)
+            assertEquals(withUris.requestId, stillPending?.requestId)
+            assertEquals(listOf(missing.toString()), stillPending?.resultUris)
+            assertEquals("Missing source", stillPending?.lastError)
+            assertTrue(store.listBatches().isEmpty())
+
+            // Retry with readable image stages once, atomically clears active_request, and stays idempotent.
+            val validUri = createJpegUri("recovered_src", Color.BLUE)
+            val retryReq = store.attachResultUris(stillPending!!, listOf(validUri))
+            val batch1 = store.stageIncomingBatch(retryReq, listOf(validUri), batchId = retryReq.requestId)
+            assertEquals(retryReq.requestId, batch1.id)
+            assertEquals(null, store.readRequest())
+            assertEquals(1, store.listBatches().size)
+
+            val batch2 = store.stageIncomingBatch(retryReq, listOf(validUri), batchId = retryReq.requestId)
+            assertEquals(batch1.id, batch2.id)
+            assertEquals(1, store.listBatches().size)
+
+            // Importing twice with the staged batch ID creates only one paper.
+            val stagedUri = Uri.fromFile(File(batch1.filePaths.single()))
+            val paperId1 = repo.addSinglePaper(examId, listOf(stagedUri), batchId = batch1.id)
+            val paperId2 = repo.addSinglePaper(examId, listOf(stagedUri), batchId = batch1.id)
+            assertEquals(paperId1, paperId2)
+            assertEquals(1, db.paperDao().getForExam(examId).size)
+        } finally {
+            store.clearAll()
+        }
+        Unit
+    }
+
+    @Test
+    fun `legacy pending request decodes deterministically and staging does not clobber newer request`() = runBlocking {
+        val store = PendingScanStore(context)
+        store.clearAll()
+        try {
+            val prefs = context.getSharedPreferences("pending_scan_store", Context.MODE_PRIVATE)
+            prefs.edit().putString(
+                "active_request",
+                """{"kind":"SINGLE","examId":7,"paperId":0,"pageId":0,"afterPage":0,"pagesPerPaper":2,"createdAtMs":12345}"""
+            ).commit()
+            val decoded1 = store.readRequest()!!
+            val decoded2 = store.readRequest()!!
+            assertEquals(decoded1.requestId, decoded2.requestId)
+            assertTrue(decoded1.requestId.startsWith("legacy_"))
+            assertTrue(decoded1.resultUris.isEmpty())
+
+            // A newer active request must survive when an older batch finishes staging.
+            val newer = PendingScanRequest(kind = PendingScanKind.BULK, examId = 8, pagesPerPaper = 2)
+            store.saveRequest(newer)
+            val olderUri = createJpegUri("older_batch", Color.CYAN)
+            val olderReq = PendingScanRequest(kind = PendingScanKind.SINGLE, examId = 7, pagesPerPaper = 2)
+            store.stageIncomingBatch(olderReq, listOf(olderUri), batchId = olderReq.requestId)
+            assertEquals(newer.requestId, store.readRequest()?.requestId)
+            assertEquals(1, store.listBatches().size)
+        } finally {
+            store.clearAll()
+        }
+        Unit
+    }
+
     private fun createJpegBytes(color: Int, width: Int = 160, height: Int = 220): ByteArray {
         val bm = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
         val out = java.io.ByteArrayOutputStream()

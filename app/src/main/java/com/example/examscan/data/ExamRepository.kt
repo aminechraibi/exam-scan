@@ -1186,38 +1186,67 @@ class ExamRepository(
         )
         val idx = copyCallCounter++
         beforeCopyAndLabelHookForTest?.invoke(idx)
-        val dir = File(context.filesDir, "scans/exam_$examId/paper_$paperNo").apply { mkdirs() }
-        val original = ImageProcessor.newImmutablePageFile(dir, pageNo, "original")
-        val labeled = ImageProcessor.newImmutablePageFile(dir, pageNo, "labeled")
+        val examDir = File(context.filesDir, "scans/exam_$examId")
+        val dir = File(examDir, "paper_$paperNo")
+        var original: File? = null
+        var labeled: File? = null
+        var tempCopy: File? = null
         try {
             val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open scan")
+            dir.mkdirs()
+            val origFile = ImageProcessor.newImmutablePageFile(dir, pageNo, "original")
+            original = origFile
+            val labFile = ImageProcessor.newImmutablePageFile(dir, pageNo, "labeled")
+            labeled = labFile
+            val tmpFile = File(dir, "${origFile.name}.tmp.jpg")
+            tempCopy = tmpFile
             input.use { source ->
-                original.outputStream().use { out ->
+                tmpFile.outputStream().use { out ->
                     source.copyTo(out)
                     out.flush()
                 }
             }
-            require(ImageProcessor.isReadableImage(original)) { "Scanned image is empty or corrupted" }
-            val hash = ImageProcessor.computeSha256(original)
+            require(ImageProcessor.isReadableImage(tmpFile)) { "Scanned image is empty or corrupted" }
+            if (!tmpFile.renameTo(origFile)) {
+                tmpFile.copyTo(origFile, overwrite = true)
+                tmpFile.delete()
+            }
+            tempCopy = null
+            val hash = ImageProcessor.computeSha256(origFile)
             ImageProcessor.renderEditedAndLabeled(
                 context = context,
-                original = original,
-                output = labeled,
+                original = origFile,
+                output = labFile,
                 label = ExamFileRules.paperLabel(paperNo)
             )
+            require(ImageProcessor.isReadableImage(labFile)) { "Labeled image failed validation" }
             Diagnostics.operationFinished(
                 DiagnosticCategory.STORAGE,
                 "copy_and_label_page",
                 operationId,
                 started,
-                mapOf("input_bytes" to original.length(), "output_bytes" to labeled.length(), "page_number" to pageNo)
+                mapOf("input_bytes" to origFile.length(), "output_bytes" to labFile.length(), "page_number" to pageNo)
             )
-            return SavedPageFiles(original.absolutePath, labeled.absolutePath, hash)
+            return SavedPageFiles(origFile.absolutePath, labFile.absolutePath, hash)
         } catch (failure: Throwable) {
             Diagnostics.operationFailed(DiagnosticCategory.STORAGE, "copy_and_label_page", operationId, started, failure)
             Diagnostics.log(DiagnosticCategory.STORAGE, "image_write_failed", error = failure)
-            original.delete()
-            labeled.delete()
+            tempCopy?.delete()
+            original?.let { f ->
+                f.delete()
+                File(dir, "${f.name}.tmp.jpg").delete()
+                File(dir, "${f.name}.swap.bak").delete()
+            }
+            labeled?.let { f ->
+                f.delete()
+                File(dir, "${f.name}.swap.bak").delete()
+                dir.listFiles()?.forEach { candidate ->
+                    if (candidate.isFile && candidate.name.startsWith("${f.name}.") && candidate.name.endsWith(".tmp.jpg")) {
+                        candidate.delete()
+                    }
+                }
+            }
+            pruneEmptyParentDirs(listOf(dir, examDir))
             throw failure
         }
     }
@@ -1425,8 +1454,18 @@ class ExamRepository(
     }
 
     private fun pruneEmptyParentDirs(dirs: List<File?>) {
-        dirs.filterNotNull().distinct().forEach { dir ->
-            if (dir.isDirectory && dir.listFiles().isNullOrEmpty()) {
+        val scansRoot = File(context.filesDir, "scans")
+        val scansPrefix = scansRoot.absolutePath + File.separator
+        val candidates = linkedSetOf<File>()
+        dirs.filterNotNull().forEach { dir ->
+            candidates += dir
+            val parent = dir.parentFile
+            if (parent != null && parent != scansRoot && parent.absolutePath.startsWith(scansPrefix)) {
+                candidates += parent
+            }
+        }
+        candidates.sortedByDescending { it.absolutePath.length }.forEach { dir ->
+            if (dir != scansRoot && dir.isDirectory && dir.listFiles().isNullOrEmpty()) {
                 dir.delete()
             }
         }

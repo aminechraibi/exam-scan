@@ -57,6 +57,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _recoverableBatches = MutableStateFlow(pendingScanStore.listBatches())
     val recoverableBatches: StateFlow<List<RecoverableScanBatch>> = _recoverableBatches.asStateFlow()
 
+    private val _pendingUnstagedRequest = MutableStateFlow(readUnstagedRequest())
+    val pendingUnstagedRequest: StateFlow<PendingScanRequest?> = _pendingUnstagedRequest.asStateFlow()
+
     fun exam(id: Long) = repo.observeExam(id)
     fun papers(id: Long) = repo.observePapers(id)
     fun pages(id: Long) = repo.observePages(id)
@@ -72,10 +75,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun savePendingScanRequest(request: PendingScanRequest) = pendingScanStore.saveRequest(request)
     fun peekPendingScanRequest(): PendingScanRequest? = pendingScanStore.readRequest()
     fun consumePendingScanRequest(): PendingScanRequest? = pendingScanStore.consumeRequest()
-    fun clearPendingScanRequest() = pendingScanStore.clearRequest()
+    fun clearPendingScanRequest() {
+        pendingScanStore.clearRequest()
+        refreshRecoverableBatches()
+    }
+    fun clearPendingScanRequestIfMatches(requestId: String?) {
+        pendingScanStore.clearRequestIfMatches(requestId)
+        refreshRecoverableBatches()
+    }
+
+    private fun readUnstagedRequest(): PendingScanRequest? =
+        pendingScanStore.readRequest()?.takeIf { it.resultUris.isNotEmpty() }
 
     fun refreshRecoverableBatches() {
         _recoverableBatches.value = pendingScanStore.listBatches()
+        _pendingUnstagedRequest.value = readUnstagedRequest()
+    }
+
+    /**
+     * Synchronously commits ML Kit result URIs onto the persisted request BEFORE launching
+     * async staging so process death immediately after onActivityResult never loses the scan.
+     */
+    fun persistScanResultAndProcess(
+        request: PendingScanRequest,
+        uris: List<Uri>,
+        done: (String) -> Unit = {},
+        failed: (Throwable) -> Unit = {}
+    ) {
+        if (uris.isEmpty()) return
+        val durableReq = pendingScanStore.attachResultUris(request, uris)
+        _pendingUnstagedRequest.value = durableReq
+        stageAndProcessScanResult(durableReq, uris, done, failed)
+    }
+
+    fun retryPendingUnstagedRequest(
+        request: PendingScanRequest,
+        done: (String) -> Unit = {},
+        failed: (Throwable) -> Unit = {}
+    ) {
+        val uris = request.resultUris.map { Uri.parse(it) }
+        if (uris.isEmpty()) {
+            discardPendingUnstagedRequest(request.requestId)
+            return
+        }
+        stageAndProcessScanResult(request, uris, done, failed)
+    }
+
+    fun discardPendingUnstagedRequest(requestId: String) {
+        pendingScanStore.clearRequestIfMatches(requestId)
+        refreshRecoverableBatches()
     }
 
     fun stageAndProcessScanResult(
@@ -85,19 +133,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         failed: (Throwable) -> Unit = {}
     ) = viewModelScope.launch {
         if (uris.isEmpty()) return@launch
+        val durableReq = if (request.resultUris.isEmpty()) {
+            pendingScanStore.attachResultUris(request, uris).also { _pendingUnstagedRequest.value = it }
+        } else {
+            request
+        }
         if (_busy.value != null) {
             // Still stage so the successful scan result is never silently dropped.
             runCatching {
-                pendingScanStore.stageIncomingBatch(request, uris)
+                pendingScanStore.stageIncomingBatch(durableReq, uris, batchId = durableReq.requestId)
                 refreshRecoverableBatches()
-            }.onFailure { failed(it) }
+            }.onFailure { t ->
+                pendingScanStore.recordRequestError(durableReq.requestId, t.message ?: "Staging failed")
+                refreshRecoverableBatches()
+                failed(t)
+            }
             return@launch
         }
         _busy.value = BusyProgress("Staging scan results…", 0, uris.size)
         val batch = try {
-            pendingScanStore.stageIncomingBatch(request, uris).also { refreshRecoverableBatches() }
+            pendingScanStore.stageIncomingBatch(durableReq, uris, batchId = durableReq.requestId)
+                .also { refreshRecoverableBatches() }
         } catch (t: Throwable) {
             _busy.value = null
+            pendingScanStore.recordRequestError(durableReq.requestId, t.message ?: "Staging failed")
+            refreshRecoverableBatches()
             Diagnostics.log(DiagnosticCategory.STORAGE, "scan_stage_failed", error = t)
             failed(t)
             return@launch
@@ -491,6 +551,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     ): RestoreSummary = backupManager.importAutoFromUri(uri, onProgress, conflictPolicy)
     suspend fun clearAllData() {
         repo.clearAllData()
+        pendingScanStore.clearAll()
         refreshRecoverableBatches()
     }
 }

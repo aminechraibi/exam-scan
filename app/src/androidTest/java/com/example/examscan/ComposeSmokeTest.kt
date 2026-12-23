@@ -40,11 +40,25 @@ class ComposeSmokeTest {
     }
 
     @Test fun diagnosticsSettingsAreReachable() {
-        compose.onNodeWithTag("diagnostics_settings_button").performClick()
+        compose.onNodeWithTag("diagnostics_settings_button").assertIsDisplayed().performClick()
+        compose.waitUntil(timeoutMillis = 5_000) {
+            runCatching {
+                compose.onNodeWithTag("diagnostics_list").fetchSemanticsNode()
+                true
+            }.getOrDefault(false)
+        }
+        compose.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(hasTestTag("diagnostics_section_title"))
+        compose.onNodeWithTag("diagnostics_section_title").assertIsDisplayed()
         compose.onNodeWithText("Diagnostics").assertIsDisplayed()
+        compose.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(hasTestTag("diagnostics_master_switch"))
         compose.onNodeWithTag("diagnostics_master_switch").assertIsDisplayed()
-        compose.onNodeWithTag("diagnostics_list").performScrollToNode(hasTestTag("share_diagnostics_button"))
-        compose.onNodeWithTag("share_diagnostics_button").assertIsNotEnabled()
+        compose.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(hasTestTag("share_diagnostics_button"))
+        compose.onNodeWithTag("share_diagnostics_button")
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
     }
 
 }

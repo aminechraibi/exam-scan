@@ -445,6 +445,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 item {
                     SectionCard(
                         title = stringResource(R.string.diagnostics_title),
+                        titleTestTag = "diagnostics_section_title",
                         leadingIcon = { Icon(Icons.Default.BugReport, contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
                     ) {
                         Text(
@@ -790,6 +791,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
 @Composable
 private fun SectionCard(
     title: String,
+    titleTestTag: String? = null,
     leadingIcon: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
@@ -808,7 +810,8 @@ private fun SectionCard(
                 Text(
                     title,
                     style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = if (titleTestTag != null) Modifier.testTag(titleTestTag) else Modifier
                 )
             }
             Spacer(Modifier.height(10.dp))

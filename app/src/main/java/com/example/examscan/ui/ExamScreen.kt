@@ -122,6 +122,7 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
     val rawPapers by vm.papers(examId).collectAsState(initial = emptyList())
     val busy by vm.busy.collectAsStateWithLifecycle()
     val recoverableBatches by vm.recoverableBatches.collectAsStateWithLifecycle()
+    val pendingUnstaged by vm.pendingUnstagedRequest.collectAsStateWithLifecycle()
     val activity = LocalActivity.current ?: return
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -173,6 +174,12 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                 (it.request.kind == PendingScanKind.SINGLE || it.request.kind == PendingScanKind.BULK)
         }
     }
+    val examUnstagedRequest = remember(pendingUnstaged, examId) {
+        pendingUnstaged?.takeIf {
+            it.examId == examId &&
+                (it.kind == PendingScanKind.SINGLE || it.kind == PendingScanKind.BULK)
+        }
+    }
 
     val saveLauncher = rememberLauncherForActivityResult(StartActivityForResult()) { result ->
         val target = result.data?.data
@@ -199,7 +206,7 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
 
     val scanLauncher = rememberLauncherForActivityResult(StartIntentSenderForResult()) { r ->
         launchInFlight = false
-        val persistedReq = vm.consumePendingScanRequest()
+        val persistedReq = vm.peekPendingScanRequest()
         if (r.resultCode == Activity.RESULT_OK) {
             val result = GmsDocumentScanningResult.fromActivityResultIntent(r.data)
             val uris = result?.pages?.map { it.imageUri }.orEmpty()
@@ -218,16 +225,19 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                 )
             )
             if (uris.isNotEmpty()) {
-                vm.stageAndProcessScanResult(
+                // Keep active_request persisted with result URIs until durable staging commits.
+                vm.persistScanResultAndProcess(
                     request = effectiveReq,
                     uris = uris,
                     done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                     failed = { error = it.message ?: "Failed to save scan. You can retry from the recovery banner." }
                 )
             } else {
+                vm.clearPendingScanRequestIfMatches(persistedReq?.requestId)
                 error = "Scanner returned no pages. Please try scanning again."
             }
         } else {
+            vm.clearPendingScanRequestIfMatches(persistedReq?.requestId)
             Diagnostics.log(DiagnosticCategory.ML_KIT, "scanner_cancelled", mapOf("result_code" to r.resultCode))
         }
     }
@@ -258,7 +268,7 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
             }
             .addOnFailureListener {
                 launchInFlight = false
-                vm.clearPendingScanRequest()
+                vm.clearPendingScanRequestIfMatches(req.requestId)
                 Diagnostics.log(DiagnosticCategory.ML_KIT, "scanner_launch_failed", error = it)
                 error = it.message ?: "Scanner unavailable"
             }
@@ -466,6 +476,26 @@ fun ExamScreen(vm: AppViewModel, nav: NavHostController, examId: Long) {
                     .fillMaxSize()
                     .widthIn(max = 720.dp)
             ) {
+                examUnstagedRequest?.let { pending ->
+                    RecoverableScanBanner(
+                        title = stringResource(R.string.scan_recovery_title),
+                        subtitle = buildString {
+                            append(stringResource(R.string.scan_recovery_body, pending.resultUris.size))
+                            if (pending.lastError.isNotBlank()) {
+                                append(" (${pending.lastError})")
+                            }
+                        },
+                        onRetry = {
+                            vm.retryPendingUnstagedRequest(
+                                request = pending,
+                                done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                                failed = { error = it.message ?: "Failed to save scan" }
+                            )
+                        },
+                        onDiscard = { vm.discardPendingUnstagedRequest(pending.requestId) }
+                    )
+                }
+
                 examRecoveryBatches.forEach { batch ->
                     RecoverableScanBanner(
                         title = stringResource(R.string.scan_recovery_title),

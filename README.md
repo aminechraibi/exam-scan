@@ -97,9 +97,11 @@ ML Kit Document Scanner returns a processed document JPEG and does not expose th
 ### Commands
 
 ```bash
-# Debug build, unit + Robolectric tests, lint, and R8 check (no release keystore required)
-./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug :app:minifyReleaseWithR8
+# Debug build, androidTest compilation, unit + Robolectric tests, lint, and R8 check (no release keystore required)
+./gradlew :app:assembleDebug :app:compileDebugAndroidTestKotlin :app:testDebugUnitTest :app:lintDebug :app:minifyReleaseWithR8
 ```
+
+Instrumented UI and Room/repository integration tests (`:app:connectedDebugAndroidTest`, 30 tests) run on an API 34 Android emulator in GitHub Actions, and live ML Kit Document Scanner capture requires a physical Android device with Google Play services.
 
 Debug APK output:
 ```text

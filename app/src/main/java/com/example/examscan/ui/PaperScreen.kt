@@ -94,6 +94,7 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
     val pages by vm.pages(paperId).collectAsState(initial = emptyList())
     val busy by vm.busy.collectAsStateWithLifecycle()
     val recoverableBatches by vm.recoverableBatches.collectAsStateWithLifecycle()
+    val pendingUnstaged by vm.pendingUnstagedRequest.collectAsStateWithLifecycle()
     val activity = LocalActivity.current ?: return
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -123,10 +124,16 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
                 it.request.paperId == paperId
         }
     }
+    val paperUnstagedRequest = remember(pendingUnstaged, paperId) {
+        pendingUnstaged?.takeIf {
+            (it.kind == PendingScanKind.INSERT || it.kind == PendingScanKind.REPLACE) &&
+                it.paperId == paperId
+        }
+    }
 
     val launcher = rememberLauncherForActivityResult(StartIntentSenderForResult()) { r ->
         launchInFlight = false
-        val persistedReq = vm.consumePendingScanRequest()
+        val persistedReq = vm.peekPendingScanRequest()
         if (r.resultCode == Activity.RESULT_OK) {
             val uri = GmsDocumentScanningResult.fromActivityResultIntent(r.data)?.pages?.firstOrNull()?.imageUri
             if (uri != null) {
@@ -136,15 +143,19 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
                     paperId = paperId,
                     afterPage = pages.size
                 )
-                vm.stageAndProcessScanResult(
+                // Keep active_request persisted with result URIs until durable staging commits.
+                vm.persistScanResultAndProcess(
                     request = effectiveReq,
                     uris = listOf(uri),
                     done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                     failed = { error = it.message ?: "Failed to save scanned page. You can retry from the recovery banner." }
                 )
             } else {
+                vm.clearPendingScanRequestIfMatches(persistedReq?.requestId)
                 error = "Scanner returned no page image. Please try again."
             }
+        } else {
+            vm.clearPendingScanRequestIfMatches(persistedReq?.requestId)
         }
     }
 
@@ -177,7 +188,7 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
             .addOnSuccessListener { launcher.launch(IntentSenderRequest.Builder(it).build()) }
             .addOnFailureListener {
                 launchInFlight = false
-                vm.clearPendingScanRequest()
+                vm.clearPendingScanRequestIfMatches(req.requestId)
                 error = it.message ?: "Scanner unavailable"
             }
     }
@@ -230,6 +241,27 @@ fun PaperScreen(vm: AppViewModel, nav: NavHostController, paperId: Long, expecte
                 .padding(pad),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            paperUnstagedRequest?.let { pending ->
+                RecoverableScanBanner(
+                    title = stringResource(R.string.scan_recovery_title),
+                    subtitle = buildString {
+                        append(stringResource(R.string.scan_recovery_body, pending.resultUris.size))
+                        if (pending.lastError.isNotBlank()) {
+                            append(" (${pending.lastError})")
+                        }
+                    },
+                    onRetry = {
+                        vm.retryPendingUnstagedRequest(
+                            request = pending,
+                            done = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+                            failed = { error = it.message ?: "Failed to save scan" }
+                        )
+                    },
+                    onDiscard = { vm.discardPendingUnstagedRequest(pending.requestId) },
+                    modifier = Modifier.widthIn(max = 720.dp)
+                )
+            }
+
             paperRecoveryBatches.forEach { batch ->
                 RecoverableScanBanner(
                     title = stringResource(R.string.scan_recovery_title),
